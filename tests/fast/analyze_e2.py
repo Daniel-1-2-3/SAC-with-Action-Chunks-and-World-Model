@@ -12,7 +12,7 @@ import numpy as np
 
 KEYS = ('wm/loss_consistency', 'wm/loss_reward', 'wm/loss_value',
         'wm/loss_pi', 'wm/proposer_loss', 'sac/critic_loss',
-        'sac/diagnosis/critic_q_real',
+        'diagnosis/critic_q_real',
         'select/tree_grown_frac', 'select/pick_changed',
         'select/reach_picked',
         'select/trusted_frac_d1', 'select/trusted_frac_d2',
