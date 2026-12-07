@@ -242,3 +242,45 @@ defaults:
     # smoke runs shrink it through this key.
     final_eval_episodes: 100
 
+  # train_aqc_wm.py only: the world model decides WHEN a commitment is
+  # reconsidered; AQC's critics decide what happens then. Every threshold
+  # is an absolute percentile of the FIXED offline dataset -- never online
+  # data, never the agent's own recent decisions (the brief's Part 5.5).
+  wm:
+    planned_checkpoints: True
+    surprise: True
+    # The continuation candidate's tail (the j actions that make it
+    # scorable at full length; never executed): proposer = the latent
+    # chunk proposer at the imagined end latent (the method); repeat =
+    # repeat the last real action (a control); none = score the
+    # continuation only at scales k <= h - j.
+    tail: proposer
+    # Dynamics heads for the disagreement signal.
+    num_dyn: 4
+    calibration_percentile: 99
+    # Model updates between calibrations (the first runs at update 1, so
+    # thresholds exist from the start, self-consistently for the model of
+    # that moment).
+    calibrate_every: 1000
+    calibration_samples: 4096
+    # Every this many steps, evaluation also runs the same networks under
+    # PLAIN AQC execution (eval_plain/), separating better data
+    # collection from better execution.
+    eval_plain_every: 50000
+    proposer_hidden: 512
+    proposer_lr: 3e-4
+
+  # quick_test_aqc_wm.py: one offline training, then paired evaluation of
+  # execution rules on identical start states (the brief's Part 7).
+  quick:
+    offline_steps: 500000
+    episodes: 200
+    # Episode e resets the environment with seed eval_seed + e in EVERY
+    # mode, so modes are compared on identical start states.
+    eval_seed: 1000
+    # A saved checkpoint directory to evaluate instead of training
+    # (phase 1 is skipped). Works with checkpoints from both training
+    # files; a train_aqc.py checkpoint has no world model, so only the
+    # qc and aqc modes run from one.
+    load_dir: ''
+

@@ -285,6 +285,19 @@ def run(config, arm_cls):
         rep = arm.report(replay)
         if rep:
             log_dict.update(numeric_metrics(rep))
+        if hasattr(arm, 'extra_evaluations'):
+            # A second pass with a different execution rule on the same
+            # networks (AQC+WM's eval_plain/). Same per-episode reset
+            # seeds, so the passes see identical start states.
+            for prefix, extra_controller in arm.extra_evaluations(step):
+                extra = eval_chunk_in_env(
+                    env, arm.policy, general.eval_episodes, OBS_KEY,
+                    chunk_len, eef_slice=eef_slice, record_video=False,
+                    selector=None, controller=extra_controller,
+                    episode_seed_base=episode_seed_base)
+                log_dict[f'{prefix}/success_rate'] = extra['success_rate']
+                log_dict[f'{prefix}/mean_return'] = extra['mean_return']
+                log_dict[f'{prefix}/coherence'] = extra['coherence']
         # Selection attribution since the last log step, so a run without
         # wandb still shows whether the model is doing anything.
         attrib = {k: v for k, v in last_extra.items()
