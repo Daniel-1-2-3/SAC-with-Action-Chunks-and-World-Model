@@ -150,7 +150,8 @@ class AQCWorldModelArm(AQCArm):
         proposer_loss = self.proposer.train_step(
             facade, self.model, windows['obs'][:, 0])
         self._model_updates += 1
-        if self._model_updates % int(self.config.wm.calibrate_every) == 1:
+        if (self._model_updates - 1) \
+                % int(self.config.wm.calibrate_every) == 0:
             self.monitor.calibrate(replay)
         if not metrics_on:
             return {}
