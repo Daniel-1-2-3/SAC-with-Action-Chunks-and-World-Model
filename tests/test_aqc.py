@@ -8,8 +8,12 @@ import numpy as np
 import pytest
 import torch
 
-from sac_chunked.aqc_agent import (AQCAgent, AQCStepController,
-                                   expectile_weight, prefix_pool)
+from sac_chunked.aqc_agent import (
+    AQCAgent,
+    AQCStepController,
+    expectile_weight,
+    prefix_pool,
+)
 from sac_chunked.chunk_utils import pool_chunk_np, step_valid_np
 from sac_chunked.qc_agent import QCAgent
 from sac_chunked.replay import ChunkTransitionReplay
@@ -55,8 +59,8 @@ def random_window_batch(batch=16, horizon=4, repr_dim=8, action_dim=2,
         'masks': to(masks), 'step_valid': to(step_valid),
         'next_obs': to(next_obs),
     }
-    numpy_parts = dict(rewards=rewards, masks=masks, terminals=terminals,
-                       step_valid=step_valid)
+    numpy_parts = {'rewards': rewards, 'masks': masks,
+                   'terminals': terminals, 'step_valid': step_valid}
     return torch_batch, numpy_parts
 
 
@@ -127,11 +131,28 @@ def test_t1_update_and_act_match_restored_qc_port():
         assert torch.allclose(p, q, rtol=1e-5, atol=1e-6)
 
 
+def test_full_update_with_partial_scales_runs_and_is_finite():
+    """ Regression guard: one update with partial scales present (the
+        multi-scale path T1 does not exercise) returns finite losses for
+        every network and leaves parameters finite. """
+    agent = build_aqc(horizon=4, scales=(1, 2, 4))
+    batch, _ = random_window_batch(horizon=4)
+    metrics = agent.update(batch)
+    expected = {'long_critic_loss', 'long_value_loss',
+                'behaviour_policy_loss', 'partial_critic_loss_k1',
+                'partial_value_loss_k1', 'partial_critic_loss_k2',
+                'partial_value_loss_k2'}
+    assert expected <= set(metrics)
+    assert all(np.isfinite(v) for v in metrics.values())
+    for p in agent.partial_critics.parameters():
+        assert torch.isfinite(p).all()
+
+
 # --------------------------------------------------------------------- T2
 
 def slow_prefix_reference(rewards, masks, terminals, gamma, k):
     """ Plain-Python per-window prefix quantities. """
-    batch, horizon = rewards.shape
+    batch, _horizon = rewards.shape
     pooled = np.zeros(batch)
     mask = np.zeros(batch)
     valid = np.zeros(batch)

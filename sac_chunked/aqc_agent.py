@@ -52,7 +52,7 @@
 
 import numpy as np
 import torch
-import torch.nn as nn
+from torch import nn
 
 from sac_chunked.sac_chunk_agent import ActorVectorField, ChunkCritic, build_mlp
 
@@ -194,7 +194,7 @@ class AQCAgent:
 
         if compile_nets:
             try:
-                opts = dict(mode='default', fullgraph=False)
+                opts = {'mode': 'default', 'fullgraph': False}
                 self.actor_bc_flow = torch.compile(self.actor_bc_flow, **opts)
                 self.long_critic = torch.compile(self.long_critic, **opts)
                 self.long_critic_target = torch.compile(self.long_critic_target, **opts)
@@ -437,7 +437,6 @@ class AQCAgent:
                 value_k_targets[k] = self._aggregate(
                     self.partial_critic_targets[str(k)](
                         feat, chunk[:, :self.action_dim * k]))
-                partial_valid[k] = valid_k
 
         # --- losses, all from pre-update parameters
         qs_h = self.long_critic(feat, chunk)
