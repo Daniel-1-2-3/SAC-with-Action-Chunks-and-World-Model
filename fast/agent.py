@@ -193,22 +193,36 @@ class FastChunkAgent:
     @torch.no_grad()
     def score_candidates(self, feat, n, noises=None, source='actor',
                          seed_indices=None):
-        """ The old selector's candidate draw and critic scoring, batched:
-            feat (S, obs) one state per seed (S = len(seed_indices) when a
-            subset of seeds is deciding). Returns
-            (cands (S, n, chunk_dim), qs (S, E, n, 1), critic_score (S, n)). """
-        feat_n = feat.unsqueeze(1).expand(-1, n, -1)
+        """ The old selector's candidate draw and critic scoring: feat
+            (S, obs) one state per seed (S = len(seed_indices) when a subset
+            of seeds is deciding). Returns
+            (cands (S, n, chunk_dim), qs (S, E, n, 1), critic_score (S, n)).
+
+            Each seed is scored in its own fixed-shape call: the critic's
+            batched kernel rounds the last bit differently depending on how
+            many seeds share the call, and selection must give seed s the
+            same scores whether it decides alone or alongside other seeds
+            (a near-tie argmax flipping on that bit would change the chosen
+            chunk and fork the whole run). """
+        if seed_indices is None:
+            seed_indices = list(range(self.num_seeds))
         if noises is None:
             noises = self.noise(n, seed_indices)
-        if source == 'bc':
-            cands = self.compute_flow_actions(feat_n, noises,
-                                              seed_indices=seed_indices)
-        else:
-            cands = self.sample_chunk(feat_n, noises, seed_indices=seed_indices)
-        qs = self._critic_fn(self.sliced(self.critic_params, seed_indices),
-                             feat_n, cands)
-        critic_score = self._agg(qs).squeeze(-1)
-        return cands, qs, critic_score
+        cands, qs, scores = [], [], []
+        for position, seed in enumerate(seed_indices):
+            feat_n = feat[position:position + 1].unsqueeze(1).expand(-1, n, -1)
+            noise = noises[position:position + 1]
+            if source == 'bc':
+                cand = self.compute_flow_actions(feat_n, noise,
+                                                 seed_indices=[seed])
+            else:
+                cand = self.sample_chunk(feat_n, noise, seed_indices=[seed])
+            q = self._critic_fn(self.sliced(self.critic_params, [seed]),
+                                feat_n, cand)
+            cands.append(cand)
+            qs.append(q)
+            scores.append(self._agg(q).squeeze(-1))
+        return torch.cat(cands), torch.cat(qs), torch.cat(scores)
 
     @torch.no_grad()
     def act_best_of_n(self, feat, n, noises=None, source='actor',
