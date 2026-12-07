@@ -28,6 +28,9 @@ defaults:
     start_training: 5000        # main.py `if i >= FLAGS.start_training`
     log_every: 100
     save_every: 10000
+    # Upload each checkpoint save to wandb as an artifact when wandb is
+    # on, so a stopped pod without persistent storage loses nothing.
+    upload_checkpoints: True
     eval_every: 10000
     eval_episodes: 20
 
@@ -62,6 +65,14 @@ defaults:
     #          i.e. QC's own sampler, still picked by the critic.
     # Training is untouched either way; only what is drawn at a decision.
     candidate_source: actor
+    # train_qc.py only: N flow-policy samples per decision for QC's own
+    # best-of-N (act, eval and TD target). Their Table 4/5 value for
+    # cube-*. QC ignores select_n and alpha.
+    qc_num_samples: 32
+    # QC's TD bootstrap: bestofn = argmax over qc_num_samples BC samples at
+    # s' (paper, eq. 11); single = one BC sample (attribution: removes the
+    # max-over-N bias, acting unchanged).
+    qc_target: bestofn
     utd_ratio: 1
     batch_size: 256
     # main.py FLAGS.buffer_size. Capacity at runtime is
@@ -117,8 +128,7 @@ defaults:
     #          gamma^chunk_len * chunk_mask * min two random TARGET heads at
     #          (z', prior chunk unrolled in latent space). The policy prior
     #          trains against the chunk Q of its own unrolled chunk.
-    #          arms/tree_explore.py keeps this off; see tdmpc/agent.py
-    #          _chunk_value_loss.
+    #          See tdmpc/agent.py _chunk_value_loss.
     q_mode: step
     # How the chunk-Q reduces its OWN bootstrap heads:
     #   mean  average all heads -- the QC critic's q_agg, so both value
@@ -193,36 +203,84 @@ defaults:
   # its own block.
   # ---------------------------------------------------------------------
 
-  # train_tree_explore.py and train_tree_switch.py: the combined method plus a
-  # world-model tree at act-time selection during online collection only.
-  # Training, targets and eval are the combined method's.
-  tree:
-    beta: 1.0              # bonus weight; 0 = every decision is the combined method's
-    num_dyn: 4             # dynamics heads for disagreement (>= 2 when beta > 0)
-    depth: 4               # imagined chunks deep; 1 = no tree, only each candidate's own end point (the depth control)
-    beam: 4                # nodes kept per level
-    branch: 4              # proposer chunks per kept node
-    root_bc: 8             # extra flow behaviour-cloning candidates at the root, explore decisions only
-    trust_cap: 2.0         # node trusted while its disagreement <= trust_cap x the real-data reference at its depth
-    reach_cap: 2.0         # bonus <= amount x spread of critic values x reach_cap
-    min_amount: 0.05       # below this explore amount the tree is not grown
-    ref_every: 100         # model updates between trust-reference measurements
-    ref_rate: 0.1          # running-average rate of the trust reference
-    memory_offline: 25000
-    memory_online: 25000
-    memory_refresh_every: 10000
-    memory_k: 5
+  # train_aqc.py and train_aqc_wm.py: AQC (arXiv 2605.05544).
+  aqc:
+    # Table 5 per-domain settings, selected from general.env_name through
+    # the domain rows below. horizon 0, scales [0] and expectile 0.0 mean
+    # "take the matched domain row's value"; an environment that matches
+    # no row raises an error naming it. CLI override: --aqc.scales=1,5
+    # (brackets also accepted: --aqc.scales=[5]).
+    horizon: 0
+    scales: [0]
+    expectile: 0.0
+    domain_cube_double: {horizon: 5, scales: [1, 5], expectile: 0.9}
+    domain_cube_triple: {horizon: 5, scales: [1, 5], expectile: 0.9}
+    domain_cube_quadruple_100m: {horizon: 10, scales: [1, 5, 10], expectile: 0.9}
+    # Behaviour-policy samples at act time AND inside the long critic's
+    # TD target (QC's actor_num_samples; the paper does not pin it).
+    num_samples: 32
+    # Optimizer for every AQC network, one optimizer per network. The
+    # paper's Table 4 says AdamW but gives no weight decay; the authors'
+    # group works in JAX, where optax.adamw decays EVERY parameter, so
+    # adamw here applies weight_decay to every parameter and passes it
+    # explicitly (torch's own AdamW default of 1e-2 would be a silent
+    # 100x difference). adam = what QC's released code uses.
+    optimizer: adamw
+    weight_decay: 1.0e-4
+    # eq. 12's bootstrap: online = argmax over num_samples behaviour
+    # samples under the ONLINE critic, evaluated on the target critic
+    # (QC's code, the default); target = the paper's literal max over the
+    # target critic.
+    target_argmax: online
+    # eq. 16: standardize = z-score within each scale across candidates
+    # (population standard deviation, score_epsilon added after the
+    # square root); none = eq. 10 raw, where the per-scale value
+    # baselines matter at selection time.
+    score_normalization: standardize
+    score_epsilon: 1.0e-6
+    # The one final evaluation after training ends (final_eval/ metrics);
+    # smoke runs shrink it through this key.
+    final_eval_episodes: 100
+
+  # train_aqc_wm.py only: the world model decides WHEN a commitment is
+  # reconsidered; AQC's critics decide what happens then. Every threshold
+  # is an absolute percentile of the FIXED offline dataset -- never online
+  # data, never the agent's own recent decisions (the brief's Part 5.5).
+  wm:
+    planned_checkpoints: True
+    surprise: True
+    # The continuation candidate's tail (the j actions that make it
+    # scorable at full length; never executed): proposer = the latent
+    # chunk proposer at the imagined end latent (the method); repeat =
+    # repeat the last real action (a control); none = score the
+    # continuation only at scales k <= h - j.
+    tail: proposer
+    # Dynamics heads for the disagreement signal.
+    num_dyn: 4
+    calibration_percentile: 99
+    # Model updates between calibrations (the first runs at update 1, so
+    # thresholds exist from the start, self-consistently for the model of
+    # that moment).
+    calibrate_every: 1000
+    calibration_samples: 4096
+    # Every this many steps, evaluation also runs the same networks under
+    # PLAIN AQC execution (eval_plain/), separating better data
+    # collection from better execution.
+    eval_plain_every: 50000
     proposer_hidden: 512
     proposer_lr: 3e-4
-    bandit: True
-    bandit_window: 40
-    bandit_c: 1.0
 
-  # train_tree_switch.py only: explore amount per decision from the critic.
-  switch:
-    signal: both           # both | progress | promise | constant
-    lookback_chunks: 4
-    rank_window: 5000
-    min_history: 500
-    constant_stuck: 0.5    # signal=constant only (the timing control)
+  # quick_test_aqc_wm.py: one offline training, then paired evaluation of
+  # execution rules on identical start states (the brief's Part 7).
+  quick:
+    offline_steps: 500000
+    episodes: 200
+    # Episode e resets the environment with seed eval_seed + e in EVERY
+    # mode, so modes are compared on identical start states.
+    eval_seed: 1000
+    # A saved checkpoint directory to evaluate instead of training
+    # (phase 1 is skipped). Works with checkpoints from both training
+    # files; a train_aqc.py checkpoint has no world model, so only the
+    # qc and aqc modes run from one.
+    load_dir: ''
 
