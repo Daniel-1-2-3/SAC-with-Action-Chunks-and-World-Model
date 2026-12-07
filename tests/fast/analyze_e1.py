@@ -10,7 +10,7 @@ import sys
 
 import numpy as np
 
-KEYS = ('sac/critic_loss', 'sac/diagnosis/critic_q_real', 'sac/actor_loss',
+KEYS = ('sac/critic_loss', 'diagnosis/critic_q_real', 'sac/actor_loss',
         'sac/bc_flow_loss', 'sac/distill_loss')
 TIME_KEYS = {'wall_time_s'}
 

@@ -318,12 +318,11 @@ class FastChunkAgent:
             q_loss = -q.mean()
             actor_loss = bc_flow_loss + self.alpha * distill_loss + q_loss
 
-            metrics = self._loss_metrics(
-                qs, sq, target_Q, critic_loss, bc_flow_loss, distill_loss,
-                q_loss, actor_loss, actor_chunk, target_flow_chunk, clipped)
-            return critic_loss, actor_loss, metrics
+            aux = (qs.detach(), sq.detach(), q.detach(),
+                   actor_chunk.detach(), target_flow_chunk, bc_sq.detach())
+            return critic_loss, actor_loss, aux
 
-        critic_losses, actor_losses, metrics = vmap(per_seed_losses)(
+        critic_losses, actor_losses, aux = vmap(per_seed_losses)(
             self.critic_params, critic_params_detached, bc_params,
             onestep_params, feat, chunk, target_Q, valid, bc_feat, bc_chunk,
             bc_valid, flow_noise, flow_time, distill_noise)
@@ -335,44 +334,67 @@ class FastChunkAgent:
         total.backward()
         self.critic_opt.step()
         self.actor_opt.step()
-        return metrics
 
-    def _loss_metrics(self, qs, sq, target_Q, critic_loss, bc_flow_loss,
-                      distill_loss, q_loss, actor_loss, actor_chunk,
-                      target_flow_chunk, clipped):
-        """ The old update()'s metric dictionary, as scalars per seed (this
-            runs inside vmap, so every value is a 0-dimensional tensor that
-            vmap stacks into (seeds,)). Same names as the old engine. """
+        # Metrics are reduced OUTSIDE the vmapped region, one seed at a
+        # time on slices whose shapes do not depend on how many seeds are
+        # stacked: a reduction inside vmap runs as one batched kernel whose
+        # tiling, and so last-bit rounding, depends on the stack size. That
+        # never changes gradients (a sum's or mean's gradient is the same
+        # whatever order the forward added in), but it made a seed's LOGGED
+        # curves differ at the last float32 bit between 1-seed and 3-seed
+        # runs. Reducing each seed's slice separately keeps a seed's logged
+        # numbers identical whatever co-seeds run beside it.
+        qs_a, sq_a, q_a, actor_chunk_a, target_flow_a, bc_sq_a = aux
+        per_seed = [
+            self._loss_metrics(qs_a[s], sq_a[s], target_Q[s], valid[s],
+                               q_a[s], actor_chunk_a[s], target_flow_a[s],
+                               bc_sq_a[s])
+            for s in range(qs_a.shape[0])]
+        return {key: torch.stack([m[key] for m in per_seed])
+                for key in per_seed[0]}
+
+    def _loss_metrics(self, qs, sq, target_Q, valid, q, actor_chunk,
+                      target_flow_chunk, bc_sq):
+        """ The old update()'s metric dictionary for ONE seed, recomputed
+            from that seed's unreduced (already detached) tensors after
+            vmap. Same names and same arithmetic as the old engine; the
+            scalar losses are re-reduced here so their logged values do
+            not depend on the number of stacked seeds. """
+        critic_loss = (valid * sq).mean()
+        bc_flow_loss = bc_sq.mean()
+        distill_loss = ((actor_chunk - target_flow_chunk) ** 2).mean()
+        q_loss = -q.mean()
+        actor_loss = bc_flow_loss + self.alpha * distill_loss + q_loss
         q_mean = qs.mean(0)
         spread = qs.std(0)
-        sq_det = sq.detach()
-        flow_divisor = bc_flow_loss.detach() + self.alpha * distill_loss.detach()
-        chunk_3d = clipped.detach().reshape(-1, self.chunk_len, self.action_dim)
+        flow_divisor = bc_flow_loss + self.alpha * distill_loss
+        clipped = torch.clamp(actor_chunk, -1.0, 1.0)
+        chunk_3d = clipped.reshape(-1, self.chunk_len, self.action_dim)
         return {
-            'critic_loss': critic_loss.detach(),
+            'critic_loss': critic_loss,
             'critic_target_q': target_Q.mean(),
-            'critic_q': q_mean.detach().mean(),
-            'diagnosis/critic_q_max': q_mean.detach().max(),
-            'diagnosis/critic_q_min': q_mean.detach().min(),
-            'diagnosis/critic_ensemble_spread': spread.detach().mean(),
+            'critic_q': q_mean.mean(),
+            'diagnosis/critic_q_max': q_mean.max(),
+            'diagnosis/critic_q_min': q_mean.min(),
+            'diagnosis/critic_ensemble_spread': spread.mean(),
             'diagnosis/critic_target_q_range': target_Q.max() - target_Q.min(),
-            'diagnosis/critic_mse_real': sq_det.mean(),
-            'diagnosis/critic_spread_real': spread.detach().mean(),
+            'diagnosis/critic_mse_real': sq.mean(),
+            'diagnosis/critic_spread_real': spread.mean(),
             'diagnosis/critic_calibration':
-                spread.detach().mean() / (sq_det.mean().sqrt() + 1e-8),
-            'diagnosis/critic_q_real': q_mean.detach().mean(),
+                spread.mean() / (sq.mean().sqrt() + 1e-8),
+            'diagnosis/critic_q_real': q_mean.mean(),
             'diagnosis/critic_target_q_real': target_Q.mean(),
-            'actor_loss': actor_loss.detach(),
-            'bc_flow_loss': bc_flow_loss.detach(),
-            'distill_loss': distill_loss.detach(),
-            'actor_q_term': q_loss.detach(),
+            'actor_loss': actor_loss,
+            'bc_flow_loss': bc_flow_loss,
+            'distill_loss': distill_loss,
+            'actor_q_term': q_loss,
             'diagnosis/actor_bc_share':
-                flow_divisor / (q_loss.detach().abs() + flow_divisor).clamp_min(1e-8),
-            'diagnosis/actor_chunk_abs_mean': clipped.detach().abs().mean(),
+                flow_divisor / (q_loss.abs() + flow_divisor).clamp_min(1e-8),
+            'diagnosis/actor_chunk_abs_mean': clipped.abs().mean(),
             'diagnosis/actor_chunk_clip_frac':
-                (actor_chunk.detach().abs() > 1.0).float().mean(),
+                (actor_chunk.abs() > 1.0).float().mean(),
             'diagnosis/actor_bc_gap':
-                (actor_chunk.detach() - target_flow_chunk).abs().mean(),
+                (actor_chunk - target_flow_chunk).abs().mean(),
             'diagnosis/actor_intra_chunk_jerk':
                 (chunk_3d[:, 1:] - chunk_3d[:, :-1]).abs().mean(),
         }
