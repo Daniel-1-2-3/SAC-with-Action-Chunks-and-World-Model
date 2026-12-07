@@ -158,7 +158,7 @@ def test_r1_online_region_and_frac_split():
     # region in both engines (statistics only; streams differ by design)
     out = new.sample_chunks(64, GAMMA)
     assert out is not None
-    frac = new.last_online_frac.numpy()
+    frac = new.last_online_frac.cpu().numpy()
     assert (frac > 0.2).all() and (frac < 0.8).all()
     o = old[0].sample_chunks(64, 'cpu', np.random.default_rng(3), GAMMA)
     assert o is not None

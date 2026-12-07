@@ -48,7 +48,7 @@ class FastChunkReplay:
         # buffer's convention).
         self.success_reward_thresh = float(success_reward_thresh)
         self.offline_size = 0
-        self.last_online_frac = torch.zeros(self.num_seeds)
+        self.last_online_frac = torch.zeros(self.num_seeds, device=device)
         self._dims = {'obs': obs_dim, 'action': action_dim, 'reward': 1,
                       'next_obs': obs_dim, 'mask': 1, 'terminal': 1}
         self._offline = {}      # field -> (offline_size, dim), shared
@@ -61,6 +61,11 @@ class FastChunkReplay:
         # Old buffer bookkeeping, one value per seed.
         self.idx = torch.zeros(self.num_seeds, dtype=torch.long, device=device)
         self.size = torch.zeros(self.num_seeds, dtype=torch.long, device=device)
+        # Python mirrors of the bookkeeping (the seeds add in lockstep, so
+        # one write index serves them all); per-step checks read these and
+        # never synchronize the GPU.
+        self._idx_py = 0
+        self._size_floor = 0
         # How far each seed's ring has wrapped into the shared offline
         # region (0 while it never wraps, which is the realistic case).
         self.wrapped = torch.zeros(self.num_seeds, dtype=torch.long, device=device)
@@ -77,7 +82,7 @@ class FastChunkReplay:
     def __len__(self):
         """ The minimum size across seeds (they step in lockstep, so sizes
             only differ transiently in tests). """
-        return int(self.size.min())
+        return self._size_floor
 
     # ------------------------------------------------------------- loading
 
@@ -115,6 +120,8 @@ class FastChunkReplay:
                 (self.num_seeds, self._online_capacity, dim), device=self.device)
         self.idx[:] = n % self.capacity
         self.size[:] = n
+        self._idx_py = n % self.capacity
+        self._size_floor = n
 
         ep_ok = False
         for t in range(n):
@@ -168,6 +175,8 @@ class FastChunkReplay:
 
         self.idx = (self.idx + 1) % self.capacity
         self.size = torch.maximum(self.idx, self.size)
+        self._idx_py = (self._idx_py + 1) % self.capacity
+        self._size_floor = max(self._idx_py, self._size_floor)
 
         self._ep_success |= reward_np > self.success_reward_thresh
         done = term_np | trunc_np
@@ -237,10 +246,11 @@ class FastChunkReplay:
         return starts
 
     def _note_online_frac(self, starts):
-        if self.offline_size < int(self.size.min()):
-            self.last_online_frac = (starts >= self.offline_size).float().mean(dim=1).cpu()
+        # Stays on the device: the logging layer pulls it on logging steps.
+        if self.offline_size < self._size_floor:
+            self.last_online_frac = (starts >= self.offline_size).float().mean(dim=1)
         else:
-            self.last_online_frac = torch.zeros(self.num_seeds)
+            self.last_online_frac = torch.zeros(self.num_seeds, device=self.device)
 
     def _pool_chunk(self, rewards, masks, terminals, gamma):
         """ pool_chunk_np, same accumulation order so values are
@@ -277,7 +287,7 @@ class FastChunkReplay:
              chunk_mask (S,B,1), valid (S,B,1), step_valid (S,B,h),
              next_obs (S,B,obs)), or None while the buffer is too small. """
         h = self.chunk_len
-        if int(self.size.min()) <= h:
+        if self._size_floor <= h:
             return None
         starts = self._starts(batch_size, h, starts=starts)
         window = starts.unsqueeze(-1) + torch.arange(h, device=self.device)
@@ -309,7 +319,7 @@ class FastChunkReplay:
                              starts=None):
         """ The old sample_model_windows for every seed: dict of
             (S, B, H, ...) tensors, or None while the buffer is too small. """
-        if int(self.size.min()) < horizon:
+        if self._size_floor < horizon:
             return None
         starts = self._starts(batch_size, horizon, online_frac=online_frac,
                               starts=starts)
@@ -321,7 +331,7 @@ class FastChunkReplay:
             seed has one (per-seed absence returns None for everyone, since
             the engine logs diagnostics jointly; diagnostics never touch
             training). """
-        if int(self.size.min()) < horizon:
+        if self._size_floor < horizon:
             return None
         thr = self.success_reward_thresh if thresh is None else float(thresh)
         per_seed = []
