@@ -223,16 +223,22 @@ class FastChunkAgent:
         return chosen.reshape(feat.shape[0], self.chunk_len, self.action_dim), pick
 
     @torch.no_grad()
-    def act_best_of_n_grouped(self, feat, n, seed_indices=None):
+    def act_best_of_n_grouped(self, feat, n, seed_indices=None, noises=None):
         """ Best-of-N for MANY states per seed at once (parallel
-            evaluation): feat (S, M, obs) -> chunks (S, M, chunk_len,
-            action_dim). Candidate noise comes from each seed's generator. """
+            evaluation): feat (S, M, obs) -> chunks (S, M, chunk_dim)
+            reshaped to (S, M, chunk_len, action_dim). State m's candidates
+            sit at rows m*n:(m+1)*n of the (S, M*n, chunk_dim) noise. Pass
+            `noises` during evaluation so the training generators are not
+            consumed (their consumption would then depend on which other
+            seeds share the wave, breaking per-seed reproducibility). """
         S, M, obs_dim = feat.shape
-        generators = self.generators if seed_indices is None else \
-            [self.generators[int(i)] for i in seed_indices]
-        noises = torch.stack([
-            torch.randn(M * n, self.chunk_dim, device=self.device, generator=g)
-            for g in generators])
+        if noises is None:
+            generators = self.generators if seed_indices is None else \
+                [self.generators[int(i)] for i in seed_indices]
+            noises = torch.stack([
+                torch.randn(M * n, self.chunk_dim, device=self.device,
+                            generator=g)
+                for g in generators])
         feat_n = feat.unsqueeze(2).expand(S, M, n, obs_dim).reshape(S, M * n, obs_dim)
         cands = self.sample_chunk(feat_n, noises, seed_indices=seed_indices)
         qs = self._critic_fn(self.sliced(self.critic_params, seed_indices),

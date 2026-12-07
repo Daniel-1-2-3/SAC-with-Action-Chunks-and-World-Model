@@ -19,7 +19,14 @@
         eval_seed = 1_000_000 * (v + 1) + 1_000 * e + k
 
     which is deterministic and collision-free for v, e < 1000 and
-    k < 1000. """
+    k < 1000.
+
+    Candidate noise during evaluation comes from a dedicated per-episode
+    generator seeded with the same formula (never from the agent's per-seed
+    training generators): every episode's noise stream then depends only on
+    (seed value, eval index, episode), not on which other seeds or episodes
+    share the wave, so a seed's whole run is identical whether it trains
+    alone or stacked with others. """
 
 import numpy as np
 import torch
@@ -54,6 +61,11 @@ def evaluate_parallel(pool, agent, seed_values, eval_episodes, chunk_len,
         seeds = [evaluation_environment_seed(seed_values[s], eval_index, k)
                  for s, k in wave]
         observations = pool.reset(workers, seeds=seeds)
+        noise_generators = []
+        for episode_seed in seeds:
+            generator = torch.Generator(device=agent.device)
+            generator.manual_seed(episode_seed)
+            noise_generators.append(generator)
         running = list(range(len(wave)))
         ep_return = np.zeros(len(wave))
         ep_success = np.zeros(len(wave), dtype=bool)
@@ -72,7 +84,8 @@ def evaluate_parallel(pool, agent, seed_values, eval_episodes, chunk_len,
                 eef_tracks[i].append(
                     observations[i][eef_slice[0]:eef_slice[1]].copy())
             if step_in_chunk == 0:
-                _decide(agent, observations, running, wave, chunks, select_n)
+                _decide(agent, observations, running, wave, chunks, select_n,
+                        noise_generators)
             actions = [chunks[i, step_in_chunk] for i in running]
             obs, rewards, terminated, truncated, success = pool.step(
                 [workers[i] for i in running], actions)
@@ -112,9 +125,12 @@ def evaluate_parallel(pool, agent, seed_values, eval_episodes, chunk_len,
     return results
 
 
-def _decide(agent, observations, running, wave, chunks, select_n):
+def _decide(agent, observations, running, wave, chunks, select_n,
+            noise_generators):
     """ One grouped policy call for every running episode: states grouped
-        by seed, padded to the widest group. """
+        by seed, padded to the widest group. Candidate noise is drawn from
+        each episode's own generator (padding columns stay zero and their
+        picks are discarded), so no draw depends on the wave's makeup. """
     by_seed = {}
     for i in running:
         by_seed.setdefault(wave[i][0], []).append(i)
@@ -122,12 +138,18 @@ def _decide(agent, observations, running, wave, chunks, select_n):
     widest = max(len(v) for v in by_seed.values())
     obs_dim = observations[running[0]].shape[-1]
     feat = np.zeros((len(seed_positions), widest, obs_dim), dtype=np.float32)
+    noises = torch.zeros((len(seed_positions), widest * select_n,
+                          agent.chunk_dim), device=agent.device)
     for row, seed_position in enumerate(seed_positions):
         for column, i in enumerate(by_seed[seed_position]):
             feat[row, column] = observations[i]
+            noises[row, column * select_n:(column + 1) * select_n] = \
+                torch.randn(select_n, agent.chunk_dim, device=agent.device,
+                            generator=noise_generators[i])
     feat_t = torch.as_tensor(feat, device=agent.device)
     out = agent.act_best_of_n_grouped(feat_t, select_n,
-                                      seed_indices=seed_positions)
+                                      seed_indices=seed_positions,
+                                      noises=noises)
     out = out.cpu().numpy()
     for row, seed_position in enumerate(seed_positions):
         for column, i in enumerate(by_seed[seed_position]):
