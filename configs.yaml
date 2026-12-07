@@ -28,6 +28,9 @@ defaults:
     start_training: 5000        # main.py `if i >= FLAGS.start_training`
     log_every: 100
     save_every: 10000
+    # Upload each checkpoint save to wandb as an artifact when wandb is
+    # on, so a stopped pod without persistent storage loses nothing.
+    upload_checkpoints: True
     eval_every: 10000
     eval_episodes: 20
 

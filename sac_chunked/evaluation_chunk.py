@@ -10,7 +10,8 @@ EVAL_CSV_FIELDS = [
 ]
 
 def eval_chunk_in_env(env, policy, num_episodes, obs_key, chunk_len,
-                      eef_slice=(0, 3), record_video=False, selector=None):
+                      eef_slice=(0, 3), record_video=False, selector=None,
+                      controller=None, episode_seed_base=None):
     """ Chunked evaluation.
 
         The actor is queried once every chunk_len steps and the chunk is
@@ -22,7 +23,15 @@ def eval_chunk_in_env(env, policy, num_episodes, obs_key, chunk_len,
         behavior -- whatever ranks the candidate chunks in that arm -- not the
         bare policy. With select_n<=1 the selector is a pass-through and this
         is identical to the bare-policy path. Selection is stateless in both
-        arms, so evaluation needs no per-step bookkeeping. """
+        arms, so evaluation needs no per-step bookkeeping.
+
+        controller: a per-step controller (AQC's variable-length
+        commitments). It takes precedence over the selector and policy
+        paths and is driven through begin_episode / action / observe.
+        episode_seed_base: with a controller, episode e resets the
+        environment with seed episode_seed_base + e, so two runs evaluated
+        at the same step see identical start states. Both are None for the
+        combined arm, whose path is untouched. """
     returns, successes, lengths, coherences = [], [], [], []
     frames = []
 
@@ -37,7 +46,10 @@ def eval_chunk_in_env(env, policy, num_episodes, obs_key, chunk_len,
             record_video = False
 
     for ep in range(num_episodes):
-        obs, info = env.reset()
+        if controller is not None and episode_seed_base is not None:
+            obs, info = env.reset(seed=int((episode_seed_base + ep) % (2 ** 31)))
+        else:
+            obs, info = env.reset()
         done = False
         ep_return = 0.0
         ep_success = False
@@ -45,6 +57,8 @@ def eval_chunk_in_env(env, policy, num_episodes, obs_key, chunk_len,
         eef_track = []
         chunk = None
         chunk_pos = chunk_len
+        if controller is not None:
+            controller.begin_episode()
 
         if ep == 0:
             safe_render()
@@ -53,17 +67,23 @@ def eval_chunk_in_env(env, policy, num_episodes, obs_key, chunk_len,
             state = extract_state(obs, obs_key)
             eef_track.append(state[0][eef_slice[0]:eef_slice[1]])
 
-            if chunk_pos >= chunk_len:
-                if selector is not None:
-                    chunk = selector.select(state[0], eval_mode=True)
-                else:
-                    chunk = policy.act(state[0], eval_mode=True)
-                chunk_pos = 0
-            action = chunk[chunk_pos]
-            chunk_pos += 1
+            if controller is not None:
+                action = controller.action(state[0])
+            else:
+                if chunk_pos >= chunk_len:
+                    if selector is not None:
+                        chunk = selector.select(state[0], eval_mode=True)
+                    else:
+                        chunk = policy.act(state[0], eval_mode=True)
+                    chunk_pos = 0
+                action = chunk[chunk_pos]
+                chunk_pos += 1
 
             next_obs, reward, terminated, truncated, info = env.step(action)
             done = bool(terminated or truncated)
+            if controller is not None:
+                controller.observe(extract_state(next_obs, obs_key)[0],
+                                   float(reward), done)
             ep_return += float(reward)
             ep_len += 1
             ep_success = ep_success or bool(info.get('success', False))

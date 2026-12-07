@@ -146,6 +146,11 @@ class Arm:
 def agent_update(arm, replay, metrics_on=True):
     """ One QC-FQL critic + actor update on real replay chunks. Identical in
         every arm except for what critic_target returns. """
+    if hasattr(arm, 'agent_update'):
+        # An arm with its own update (AQC: multi-scale losses on h-step
+        # windows, its own generators). The combined arm has no such hook
+        # and takes the path below untouched.
+        return arm.agent_update(replay, metrics_on)
     chunk = arm.chunk
     batch = replay.sample_chunks(chunk.batch_size, arm.device, arm.rng, arm.gamma)
     if batch is None:
@@ -251,9 +256,20 @@ def run(config, arm_cls):
     last_extra = {}
 
     def run_eval(step, n_updates):
+        # Controller arms (AQC) evaluate through a FRESH per-evaluation
+        # controller on an evaluation-only generator re-seeded from
+        # (seed, step), and reset each evaluation episode from
+        # (seed, step, episode index), so evaluation consumes no training
+        # randomness and two training files see identical start states.
+        # Absent the hook (the combined arm), nothing changes.
+        controller = arm.build_evaluation_controller(step) \
+            if hasattr(arm, 'build_evaluation_controller') else None
+        episode_seed_base = (config.seed * 1000003 + step) % (2 ** 31) \
+            if controller is not None else None
         results = eval_chunk_in_env(
             env, arm.policy, general.eval_episodes, OBS_KEY, chunk_len,
-            eef_slice=eef_slice, record_video=use_wandb, selector=arm.selector)
+            eef_slice=eef_slice, record_video=use_wandb, selector=arm.selector,
+            controller=controller, episode_seed_base=episode_seed_base)
         print(f'step {step:7d} | return {results["mean_return"]:.2f} | '
               f'success {results["success_rate"]:.2f} | '
               f'coherence {results["coherence"]:.4f} | '
@@ -328,6 +344,12 @@ def run(config, arm_cls):
 
         if global_step < general.num_seed_steps and offline_steps == 0:
             action = env.action_space.sample()
+        elif hasattr(arm, 'step_controller'):
+            # Variable-length commitments (AQC): the controller decides
+            # (k*, chunk) and serves one action per step; observe() below
+            # advances it. The combined arm has no step_controller and
+            # takes the fixed-chunk path untouched.
+            action = arm.step_controller.action(state)
         else:
             # The chunk is executed fully before the next decision, matching
             # main.py's action_queue. The selector chooses WHICH chunk runs;
@@ -340,8 +362,11 @@ def run(config, arm_cls):
 
         env_action = ENV_ACTION_LOW + (action + 1.0) * 0.5 * (ENV_ACTION_HIGH - ENV_ACTION_LOW)
         next_obs, reward, terminated, truncated, info = env.step(env_action)
-        replay.add(state, action, reward, np.asarray(next_obs, dtype=np.float32),
-                   terminated, truncated)
+        next_state = np.asarray(next_obs, dtype=np.float32)
+        replay.add(state, action, reward, next_state, terminated, truncated)
+        if hasattr(arm, 'step_controller'):
+            arm.step_controller.observe(next_state.reshape(-1), float(reward),
+                                        bool(terminated or truncated))
         if hasattr(arm.selector, 'observe_step'):
             arm.selector.observe_step(float(reward), bool(terminated or truncated))
 
@@ -408,6 +433,22 @@ def run(config, arm_cls):
             arm.save(out_dir, 'latest')
 
     arm.save(out_dir, 'final')
+    if hasattr(arm, 'build_evaluation_controller'):
+        # One final, larger evaluation so the training endpoint is less
+        # noisy than a 20-episode eval. Controller arms only.
+        final_step = offline_steps + global_step
+        episodes = int(config.aqc.final_eval_episodes)
+        controller = arm.build_evaluation_controller(final_step)
+        base = (config.seed * 1000003 + final_step) % (2 ** 31)
+        results = eval_chunk_in_env(
+            env, arm.policy, episodes, OBS_KEY, chunk_len,
+            eef_slice=eef_slice, record_video=False, selector=None,
+            controller=controller, episode_seed_base=base)
+        print(f'final eval ({episodes} episodes) | '
+              f'return {results["mean_return"]:.2f} | '
+              f'success {results["success_rate"]:.2f}')
+        log({'final_eval/success_rate': results['success_rate'],
+             'final_eval/mean_return': results['mean_return']}, final_step)
     env.close()
     if use_wandb:
         import wandb
