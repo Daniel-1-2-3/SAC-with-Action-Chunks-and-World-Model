@@ -1,0 +1,15 @@
+# The fast engine's own block. The old configs.yaml is read unchanged;
+# this file only adds engine settings, so the old scripts never see them.
+engine:
+  # Seeds trained together in one process, one stacked model:
+  # --engine.seeds=0,1,2. A single seed also works: --engine.seeds=0.
+  seeds: '0'
+  # torch.compile mode for the update step. On CUDA the ladder
+  # reduce-overhead -> max-autotune-no-cudagraphs -> default -> off is
+  # tried from the requested mode downward, falling back automatically if
+  # a mode fails at its first call. On a machine without CUDA the graph
+  # modes do not apply and the ladder starts at default.
+  compile_mode: reduce-overhead
+  # Worker processes for the parallel evaluation pool (capped at
+  # seeds x eval_episodes). Training always uses one worker per seed.
+  env_workers: 16
