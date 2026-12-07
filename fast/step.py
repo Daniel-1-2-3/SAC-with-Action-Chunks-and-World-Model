@@ -69,6 +69,11 @@ class FastUpdateStep:
             bc_valid=step_valid, flow_noise=flow_noise, flow_time=flow_time,
             distill_noise=distill_noise)
         self.agent.update_target()
+        # The old agent_update's batch extras, per seed (GPU tensors).
+        metrics['mean_chunk_reward'] = reward.mean(dim=(1, 2))
+        metrics['mean_chunk_mask'] = mask.mean(dim=(1, 2))
+        metrics['valid_frac'] = valid.mean(dim=(1, 2))
+        metrics['diagnosis/batch_reward_max'] = reward.amax(dim=(1, 2))
         return metrics
 
     def draw_randomness(self):

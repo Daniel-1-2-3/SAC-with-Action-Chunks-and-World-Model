@@ -132,12 +132,23 @@ class FastChunkAgent:
 
     # ------------------------------------------------------------- helpers
 
-    def noise(self, batch):
+    def noise(self, batch, seed_indices=None):
         """ (seeds, batch, chunk_dim) standard normal, one generator per
-            seed, drawn outside vmap. """
+            seed, drawn outside vmap. seed_indices restricts the draw (and
+            the generator consumption) to those seeds. """
+        generators = self.generators if seed_indices is None else \
+            [self.generators[int(i)] for i in seed_indices]
         return torch.stack([
             torch.randn(batch, self.chunk_dim, device=self.device, generator=g)
-            for g in self.generators])
+            for g in generators])
+
+    def sliced(self, params, seed_indices):
+        """ A view of stacked parameters restricted to some seeds. """
+        if seed_indices is None:
+            return params
+        index = torch.as_tensor(seed_indices, dtype=torch.long,
+                                device=self.device)
+        return {name: tensor[index] for name, tensor in params.items()}
 
     def _agg(self, qs):
         """ qs (seeds, ensemble, batch, 1) -> (seeds, batch, 1), the old
@@ -150,27 +161,27 @@ class FastChunkAgent:
             params = {k: v.detach() for k, v in params.items()}
         return self._critic_fn(params, feat, chunk)
 
-    def compute_flow_actions(self, feat, noises):
+    def compute_flow_actions(self, feat, noises, seed_indices=None):
         """ The old Euler integration of the behaviour flow, batched over
             seeds: flow_steps steps on the grid t = i / flow_steps, one clip
             at the end. Used detached (the old method is no_grad). """
+        params = self.sliced(self.actor_bc_flow_params, seed_indices)
+        params = {k: v.detach() for k, v in params.items()}
         chunk = noises
         for i in range(self.flow_steps):
             t = torch.full((*chunk.shape[:-1], 1), i / self.flow_steps,
                            device=chunk.device, dtype=chunk.dtype)
-            chunk = chunk + self._bc_flow_fn(
-                {k: v.detach() for k, v in self.actor_bc_flow_params.items()},
-                feat, chunk, t) / self.flow_steps
+            chunk = chunk + self._bc_flow_fn(params, feat, chunk, t) / self.flow_steps
         return torch.clamp(chunk, -1.0, 1.0)
 
-    def sample_chunk(self, feat, noises=None):
+    def sample_chunk(self, feat, noises=None, seed_indices=None):
         """ One pass through the one-step policy, clipped: (S, B, chunk_dim). """
         if noises is None:
-            noises = self.noise(feat.shape[1])
+            noises = self.noise(feat.shape[1], seed_indices)
+        params = self.sliced(self.actor_onestep_flow_params, seed_indices)
         return torch.clamp(
-            self._onestep_fn(
-                {k: v.detach() for k, v in self.actor_onestep_flow_params.items()},
-                feat, noises), -1.0, 1.0)
+            self._onestep_fn({k: v.detach() for k, v in params.items()},
+                             feat, noises), -1.0, 1.0)
 
     @torch.no_grad()
     def chunk_target_values(self, next_feats, noises=None):
@@ -180,30 +191,66 @@ class FastChunkAgent:
         return self._agg(self.critic(next_feats, next_chunk, target=True))
 
     @torch.no_grad()
-    def score_candidates(self, feat, n, noises=None, source='actor'):
+    def score_candidates(self, feat, n, noises=None, source='actor',
+                         seed_indices=None):
         """ The old selector's candidate draw and critic scoring, batched:
-            feat (S, obs) one state per seed. Returns
+            feat (S, obs) one state per seed (S = len(seed_indices) when a
+            subset of seeds is deciding). Returns
             (cands (S, n, chunk_dim), qs (S, E, n, 1), critic_score (S, n)). """
         feat_n = feat.unsqueeze(1).expand(-1, n, -1)
         if noises is None:
-            noises = self.noise(n)
+            noises = self.noise(n, seed_indices)
         if source == 'bc':
-            cands = self.compute_flow_actions(feat_n, noises)
+            cands = self.compute_flow_actions(feat_n, noises,
+                                              seed_indices=seed_indices)
         else:
-            cands = self.sample_chunk(feat_n, noises)
-        qs = self.critic(feat_n, cands)
+            cands = self.sample_chunk(feat_n, noises, seed_indices=seed_indices)
+        qs = self._critic_fn(self.sliced(self.critic_params, seed_indices),
+                             feat_n, cands)
         critic_score = self._agg(qs).squeeze(-1)
         return cands, qs, critic_score
 
     @torch.no_grad()
-    def act_best_of_n(self, feat, n, noises=None, source='actor'):
+    def act_best_of_n(self, feat, n, noises=None, source='actor',
+                      seed_indices=None):
         """ Critic best-of-N over candidates, per seed: feat (S, obs) ->
             chunks (S, chunk_len, action_dim) and the per-seed pick index. """
-        cands, _, critic_score = self.score_candidates(feat, n, noises, source)
+        cands, _, critic_score = self.score_candidates(feat, n, noises, source,
+                                                       seed_indices)
         pick = torch.argmax(critic_score, dim=1)
-        rows = torch.arange(self.num_seeds, device=feat.device)
+        rows = torch.arange(feat.shape[0], device=feat.device)
         chosen = cands[rows, pick]
-        return chosen.reshape(self.num_seeds, self.chunk_len, self.action_dim), pick
+        return chosen.reshape(feat.shape[0], self.chunk_len, self.action_dim), pick
+
+    @torch.no_grad()
+    def act_best_of_n_grouped(self, feat, n, seed_indices=None):
+        """ Best-of-N for MANY states per seed at once (parallel
+            evaluation): feat (S, M, obs) -> chunks (S, M, chunk_len,
+            action_dim). Candidate noise comes from each seed's generator. """
+        S, M, obs_dim = feat.shape
+        generators = self.generators if seed_indices is None else \
+            [self.generators[int(i)] for i in seed_indices]
+        noises = torch.stack([
+            torch.randn(M * n, self.chunk_dim, device=self.device, generator=g)
+            for g in generators])
+        feat_n = feat.unsqueeze(2).expand(S, M, n, obs_dim).reshape(S, M * n, obs_dim)
+        cands = self.sample_chunk(feat_n, noises, seed_indices=seed_indices)
+        qs = self._critic_fn(self.sliced(self.critic_params, seed_indices),
+                             feat_n, cands)
+        score = self._agg(qs).squeeze(-1).reshape(S, M, n)
+        pick = torch.argmax(score, dim=2)                      # (S, M)
+        cands = cands.reshape(S, M, n, self.chunk_dim)
+        chosen = torch.gather(
+            cands, 2, pick[..., None, None].expand(S, M, 1, self.chunk_dim))
+        return chosen.squeeze(2).reshape(S, M, self.chunk_len, self.action_dim)
+
+    @torch.no_grad()
+    def chunk_diversity(self, feat, n_samples=8):
+        """ The old chunk_diversity per seed: spread across noise draws at
+            the same states. feat (S, B, obs) -> (S,) tensor. """
+        sub = feat[:, :min(256, feat.shape[1])]
+        chunks = torch.stack([self.sample_chunk(sub) for _ in range(n_samples)])
+        return chunks.std(dim=0).mean(dim=(1, 2))
 
     # ------------------------------------------------------------- training
 
