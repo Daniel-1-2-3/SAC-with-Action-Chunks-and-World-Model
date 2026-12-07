@@ -85,6 +85,23 @@ def prefix_pool(rewards, masks, step_valid, gamma, prefix_length):
     return pooled, mask_at_k, valid_at_k
 
 
+def uncompiled_module(net):
+    """ torch.compile wraps a module and prefixes its state_dict keys with
+        "_orig_mod."; checkpoints read and write the wrapped module so a
+        checkpoint from a compiled agent loads into an uncompiled one and
+        the reverse (wm/chunk_proposer.py keeps _raw_net for the same
+        reason). """
+    return getattr(net, '_orig_mod', net)
+
+
+def without_compile_prefix(state):
+    """ Checkpoints written before uncompiled_module carry "_orig_mod."
+        on every key when the net was compiled. """
+    prefix = '_orig_mod.'
+    return {(key[len(prefix):] if key.startswith(prefix) else key): value
+            for key, value in state.items()}
+
+
 class StateValue(nn.Module):
     """ V(state) -> (batch, 1): one head, the same MLP family as the critic
         (Xavier-uniform init, zero bias, layer norm), per the paper's
@@ -516,9 +533,10 @@ class AQCAgent:
             'aqc_meta': {'horizon': self.horizon, 'scales': self.scales,
                          'expectile': self.expectile,
                          'action_dim': self.action_dim},
-            'actor_bc_flow': self.actor_bc_flow.state_dict(),
-            'long_critic': self.long_critic.state_dict(),
-            'long_critic_target': self.long_critic_target.state_dict(),
+            'actor_bc_flow': uncompiled_module(self.actor_bc_flow).state_dict(),
+            'long_critic': uncompiled_module(self.long_critic).state_dict(),
+            'long_critic_target':
+                uncompiled_module(self.long_critic_target).state_dict(),
             'long_value': self.long_value.state_dict(),
             'long_value_target': self.long_value_target.state_dict(),
             'partial_critics': self.partial_critics.state_dict(),
@@ -537,9 +555,12 @@ class AQCAgent:
         return state
 
     def load_state_dict_all(self, state):
-        self.actor_bc_flow.load_state_dict(state['actor_bc_flow'])
-        self.long_critic.load_state_dict(state['long_critic'])
-        self.long_critic_target.load_state_dict(state['long_critic_target'])
+        uncompiled_module(self.actor_bc_flow).load_state_dict(
+            without_compile_prefix(state['actor_bc_flow']))
+        uncompiled_module(self.long_critic).load_state_dict(
+            without_compile_prefix(state['long_critic']))
+        uncompiled_module(self.long_critic_target).load_state_dict(
+            without_compile_prefix(state['long_critic_target']))
         self.long_value.load_state_dict(state['long_value'])
         self.long_value_target.load_state_dict(state['long_value_target'])
         self.partial_critics.load_state_dict(state['partial_critics'])

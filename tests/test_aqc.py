@@ -24,7 +24,7 @@ GAMMA = 0.99
 
 def build_aqc(repr_dim=8, action_dim=2, horizon=4, scales=(1, 4),
               optimizer='adam', seed=0, num_samples=8, flow_steps=3,
-              score_normalization='standardize'):
+              score_normalization='standardize', compile_nets=False):
     agent = AQCAgent(
         repr_dim=repr_dim, action_dim=action_dim, horizon=horizon,
         scales=list(scales), expectile=0.9, device=DEVICE, lr=3e-4,
@@ -32,7 +32,7 @@ def build_aqc(repr_dim=8, action_dim=2, horizon=4, scales=(1, 4),
         num_samples=num_samples, flow_steps=flow_steps, q_agg='mean',
         optimizer=optimizer, weight_decay=1e-4, target_argmax='online',
         score_normalization=score_normalization, score_epsilon=1e-6,
-        seed=seed)
+        seed=seed, compile_nets=compile_nets)
     agent.gamma = GAMMA
     return agent
 
@@ -432,3 +432,55 @@ def test_t7_controller_executes_exact_commitments():
     stats = controller.pop_stats()
     assert stats['select/scale_share_k1'] == pytest.approx(0.5)
     assert stats['select/scale_share_k5'] == pytest.approx(0.5)
+
+
+def _assert_same_parameters(agent_a, agent_b):
+    state_a = agent_a.state_dict_all()
+    state_b = agent_b.state_dict_all()
+    for name in ('actor_bc_flow', 'long_critic', 'long_critic_target',
+                 'long_value', 'long_value_target', 'partial_critics',
+                 'partial_critic_targets', 'partial_values'):
+        keys_a, keys_b = set(state_a[name]), set(state_b[name])
+        assert keys_a == keys_b, name
+        for key in keys_a:
+            assert torch.equal(state_a[name][key], state_b[name][key]), \
+                (name, key)
+
+
+def test_checkpoint_round_trips_between_compiled_and_uncompiled():
+    """ torch.compile wraps modules and used to leak "_orig_mod." into the
+        saved keys, so the quick test's uncompiled agents could not load a
+        compiled run's checkpoint. Checkpoints must carry clean keys and
+        load in both directions. """
+    compiled = build_aqc(seed=0, compile_nets=True)
+    assert hasattr(compiled.actor_bc_flow, '_orig_mod'), \
+        'torch.compile did not wrap the flow net; the test needs it'
+    state = compiled.state_dict_all()
+    for name in ('actor_bc_flow', 'long_critic', 'long_critic_target'):
+        assert all(not key.startswith('_orig_mod.') for key in state[name])
+
+    # compiled -> uncompiled
+    uncompiled = build_aqc(seed=1)
+    uncompiled.load_state_dict_all(state)
+    _assert_same_parameters(compiled, uncompiled)
+
+    # uncompiled -> compiled
+    fresh_uncompiled = build_aqc(seed=2)
+    compiled_loader = build_aqc(seed=3, compile_nets=True)
+    compiled_loader.load_state_dict_all(fresh_uncompiled.state_dict_all())
+    _assert_same_parameters(fresh_uncompiled, compiled_loader)
+
+
+def test_checkpoint_with_legacy_compile_prefix_still_loads():
+    """ Checkpoints saved before the fix carry "_orig_mod." on the three
+        compiled nets' keys; loading must strip it. """
+    source = build_aqc(seed=4)
+    state = source.state_dict_all()
+    for name in ('actor_bc_flow', 'long_critic', 'long_critic_target'):
+        state[name] = {'_orig_mod.' + key: value
+                       for key, value in state[name].items()}
+    for compile_nets in (False, True):
+        loader = build_aqc(seed=5 + int(compile_nets),
+                           compile_nets=compile_nets)
+        loader.load_state_dict_all(state)
+        _assert_same_parameters(source, loader)
