@@ -292,3 +292,102 @@ def test_s2_per_seed_gradient_clipping():
     norms2 = clip_gradients_per_seed(stacked, max_norm=1.0)
     assert float((norms2[0] - norms[0]).abs()) == 0.0
     assert float((norms2[2] - norms[2]).abs()) == 0.0
+
+
+# ------------------------------------------------- S2 for the world model
+
+def _world_model(seeds, num_dyn=4, grad_clip_norm=20.0):
+    import elements
+    from fast.tree import FastWorldModel
+    cfg = elements.Config(dict(
+        horizon=3, latent_dim=16, mlp_dim=16, enc_dim=16, enc_layers=2,
+        simnorm_dim=8, num_q=2, dropout=0.01, num_bins=11, vmin=-10.0,
+        vmax=10.0, num_dyn=num_dyn, lr=3e-4, enc_lr_scale=0.3, tau=0.01,
+        rho=0.5, consistency_coef=20.0, reward_coef=0.1, value_coef=0.1,
+        entropy_coef=1e-4, grad_clip_norm=grad_clip_norm, q_mode='step',
+        chunk_boot_agg='mean', compile_nets=False))
+    return FastWorldModel(seeds, OBS, ACT, DEVICE, cfg, 0.99, num_dyn=num_dyn,
+                          chunk_len=CL)
+
+
+def _model_windows(rng, seeds, batch, horizon, reward_scale=None):
+    def t(a):
+        return torch.as_tensor(a, device=DEVICE).float()
+    reward = rng.normal(size=(seeds, batch, horizon, 1)).astype(np.float32)
+    if reward_scale is not None:
+        reward = reward * np.asarray(reward_scale, dtype=np.float32) \
+            .reshape(seeds, 1, 1, 1)
+    return {
+        'obs': t(rng.normal(size=(seeds, batch, horizon, OBS))),
+        'next_obs': t(rng.normal(size=(seeds, batch, horizon, OBS))),
+        'action': t(rng.uniform(-1, 1, size=(seeds, batch, horizon, ACT))),
+        'reward': t(reward),
+        'mask': t(np.ones((seeds, batch, horizon, 1))),
+        'valid': t(np.ones((seeds, batch, horizon, 1))),
+    }
+
+
+def test_world_model_three_seeds_equal_three_singles():
+    """ Each seed of a 3-seed world-model update equals a 1-seed update of
+        that seed alone with the same inputs. """
+    B = 8
+    rng = np.random.default_rng(0)
+    windows = _model_windows(rng, 3, B, 3)
+    stacked = _world_model([0, 1, 2])
+    randomness = stacked.draw_update_randomness(B)
+    metrics = stacked.update(windows, *randomness)
+    for seed_position, seed in enumerate((0, 1, 2)):
+        single = _world_model([seed])
+        single_windows = {k: v[seed_position:seed_position + 1]
+                          for k, v in windows.items()}
+        single_random = tuple(r[seed_position:seed_position + 1]
+                              for r in randomness)
+        single_metrics = single.update(single_windows, *single_random)
+        for key in ('loss_total', 'loss_consistency', 'loss_reward',
+                    'loss_value', 'loss_pi', 'grad_norm'):
+            assert abs(float(metrics[key][seed_position])
+                       - float(single_metrics[key][0])) <= \
+                1e-5 * max(1.0, abs(float(single_metrics[key][0]))), key
+        for name, tensor in stacked.params.items():
+            assert relative_difference(tensor[seed_position],
+                                       single.params[name][0]) <= 1e-5, name
+
+
+def test_world_model_clipping_does_not_leak_between_seeds():
+    """ Clipping actually triggered (a clip norm far below the natural
+        gradient norms, so every seed's scale factor is active), with seed
+        1's batch perturbed: seeds 0 and 2 must be bit-identical to the
+        unperturbed run. The two-hot losses saturate for huge rewards, so
+        the perturbation changes seed 1's gradient rather than exploding
+        it; the clip being ACTIVE is what could couple the seeds. """
+    B = 8
+    rng = np.random.default_rng(1)
+    windows = _model_windows(rng, 3, B, 3)
+    rng = np.random.default_rng(1)
+    exploded = _model_windows(rng, 3, B, 3, reward_scale=[1.0, 1e6, 1.0])
+    assert torch.equal(windows['obs'], exploded['obs'])
+
+    model_a = _world_model([0, 1, 2], grad_clip_norm=0.05)
+    randomness = model_a.draw_update_randomness(B)
+    metrics_a = model_a.update(windows, *randomness)
+
+    model_b = _world_model([0, 1, 2], grad_clip_norm=0.05)   # identical init
+    metrics_b = model_b.update(exploded, *randomness)
+
+    # clipping was active for every seed, and seed 1's gradient changed
+    assert (metrics_a['grad_norm'] > 0.05).all()
+    assert (metrics_b['grad_norm'] > 0.05).all()
+    assert float(metrics_b['grad_norm'][1]) != float(metrics_a['grad_norm'][1])
+    seed1_differs = False
+    for name, tensor in model_a.params.items():
+        for seed_position in (0, 2):
+            assert torch.equal(tensor[seed_position],
+                               model_b.params[name][seed_position]), \
+                (name, seed_position)
+        if tensor.requires_grad and \
+                not torch.equal(tensor[1], model_b.params[name][1]):
+            seed1_differs = True
+    # (per-tensor difference is not guaranteed: Adam's first step is nearly
+    # sign-based, so a tensor whose gradient only changed magnitude can land
+    # on the same values -- but the perturbation must show up somewhere)
+    assert seed1_differs
