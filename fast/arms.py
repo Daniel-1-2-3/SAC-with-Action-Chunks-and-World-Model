@@ -96,9 +96,14 @@ class FastSelector:
             transfer for everything. """
         if eval_mode:
             return
-        gap = critic_score.max(dim=1).values - critic_score.mean(dim=1)
-        std = critic_score.std(dim=1)
-        best = critic_score.max(dim=1).values
+        # One row at a time, each as a (1, n) slice: the batched std/mean
+        # kernels round the last bit differently with the row count, and a
+        # seed's logged statistics must not depend on how many seeds decide
+        # together. A single-row batch executes exactly as before.
+        rows = [critic_score[p:p + 1] for p in range(critic_score.shape[0])]
+        gap = torch.cat([r.max(dim=1).values - r.mean(dim=1) for r in rows])
+        std = torch.cat([r.std(dim=1) for r in rows])
+        best = torch.cat([r.max(dim=1).values for r in rows])
         pulled = torch.stack([gap, std, best]).cpu().numpy()
         for position, seed_index in enumerate(seed_indices):
             self.statistics.accumulate(seed_index, 'score_gap', pulled[0, position])

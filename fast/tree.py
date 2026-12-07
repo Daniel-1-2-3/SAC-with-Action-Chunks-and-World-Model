@@ -993,8 +993,13 @@ class FastTreeSelector(FastSelector):
             plain_seeds = [seed_indices[p] for p in plain_positions]
             sub_score = critic_score[plain_positions]
             picks = torch.argmax(sub_score, dim=1)
-            gap = sub_score.max(dim=1).values - sub_score.mean(dim=1)
-            std = sub_score.std(dim=1)
+            # Per-row (1, n) slices: batched std/mean rounding depends on
+            # the row count, and a seed's logged statistics must not depend
+            # on how many seeds decide together (see FastSelector).
+            srows = [sub_score[r:r + 1] for r in range(sub_score.shape[0])]
+            gap = torch.cat([r.max(dim=1).values - r.mean(dim=1)
+                             for r in srows])
+            std = torch.cat([r.std(dim=1) for r in srows])
             pulled = torch.stack([picks.float(), gap, std]).cpu().numpy()
             if not eval_mode:
                 z_plain = self.model.encode(
