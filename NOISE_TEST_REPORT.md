@@ -220,6 +220,33 @@ is not positive.
   measurement on them, and one 300-step online training run per engine
   at sigma 0.2: all exit 0.
 
+**Pod engine check: why critic loss rejected the fast engine.**
+Investigated after the pod run; no change made (Daniel's call), the grid
+runs on the old engine.
+- No computation difference: both engines reduce the critic loss as
+  `(valid * (Q - target)^2).mean()` on pre-update parameters
+  (`sac_chunked/sac_chunk_agent.py` `update` vs `fast/agent.py`
+  `per_seed_losses`), and both log the INSTANTANEOUS loss of that step's
+  own batch on every log step. No logging difference either.
+- Training differs only in which random streams draw the batches and the
+  target noise -- the fast engine's per-seed generators, a different
+  stream from the old engine's by design.
+- Critic loss is a heavy-tailed per-batch quantity: at one frozen
+  checkpoint, 60 batches of the recollected sigma-0 cube-double data give
+  loss min 0.14 / median 0.33 / max 1.02 -- a 7.1x spread from batch
+  composition alone (the full 1M dataset is more diverse and wider). CPU
+  reruns of the check's recipe show the two engines' loss series
+  interleaving (cube-double medians 0.41 old vs 0.37 fast; single logged
+  steps still differ by up to 3.4x) while mean Q matches to three digits,
+  because mean Q is smooth in the batch where squared error is not.
+- The check's interval could not absorb that: the two old-engine runs
+  share seed 0 and therefore the same batch sequence, so their spread
+  measures only GPU nondeterminism, not batch-sampling noise, and an
+  instantaneous heavy-tailed metric falls outside it almost surely. The
+  pod's pattern -- old 8.21 / 3.66 / 4.40 vs fast 0.90 / 0.93 / 3.86,
+  converging by step 2000 while mean Q agreed within 2% throughout --
+  fits batch noise on an improving critic, not divergent training.
+
 ## 4. Bugs found in existing code
 
 1. `sac_chunked/sac_chunk_agent.py` (state_dict_all/load_state_dict_all,
