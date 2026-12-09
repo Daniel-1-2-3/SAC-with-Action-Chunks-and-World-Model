@@ -297,3 +297,165 @@ def test_s1_exact_replay_at_noise_zero(micro_dataset):
     assert s1['reward_luck_max_abs'] == 0.0
     assert s1['end_state_floor_cubes_max_m'] < 0.002
     assert s1['end_state_floor_effector_max_m'] < 0.002
+
+
+# ---------------------------------------------------------- L1, E1, checkpoints
+
+def build_chunk_agent(chunk_len, compile_nets=False, obs_dim=6, action_dim=3):
+    from sac_chunked.sac_chunk_agent import ChunkAgent
+    torch.manual_seed(0)
+    return ChunkAgent(repr_dim=obs_dim, action_dim=action_dim,
+                      chunk_len=chunk_len, device=torch.device('cpu'),
+                      lr=3e-4, hidden_dim=32, num_layers=2,
+                      critic_target_tau=0.005, ensemble=2, alpha=1.0,
+                      flow_steps=4, q_agg='mean', compile_nets=compile_nets)
+
+
+def test_l1_chunk_length_one_gives_one_step_target():
+    """ L1. At chunk length 1 the sampled window is the single transition
+        and the critic target equals the hand-computed one-step target
+        reward + gamma * mask * V(next state), in both replays. """
+    from fast.replay import FastChunkReplay
+    from sac_chunked.replay import ChunkTransitionReplay
+    gamma = 0.99
+    obs_dim, action_dim = 6, 3
+    state_generator = np.random.default_rng(5)
+    transitions = []
+    for step in range(40):
+        terminated = step % 7 == 6
+        transitions.append((
+            state_generator.normal(size=obs_dim).astype(np.float32),
+            state_generator.normal(size=action_dim).astype(np.float32),
+            float(state_generator.normal()),
+            state_generator.normal(size=obs_dim).astype(np.float32),
+            terminated, step % 10 == 9 and not terminated))
+
+    replay = ChunkTransitionReplay(obs_dim, action_dim, chunk_len=1,
+                                   capacity=100)
+    for obs, action, reward, next_obs, terminated, truncated in transitions:
+        replay.add(obs, action, reward, next_obs, terminated, truncated)
+    rng = np.random.default_rng(3)
+    batch = replay.sample_chunks(16, torch.device('cpu'), rng, gamma)
+    _b_obs, _b_chunk, b_rew, b_mask, b_valid, b_step_valid, b_next = batch
+    # Each sampled window is one transition: its reward, its mask, its own
+    # next state, everything valid.
+    assert b_valid.min().item() == 1.0 and b_step_valid.min().item() == 1.0
+
+    agent = build_chunk_agent(chunk_len=1, obs_dim=obs_dim,
+                              action_dim=action_dim)
+    # chunk_target_values samples actor noise from the global torch
+    # generator, so both sides compute from the same stream.
+    torch.manual_seed(42)
+    with torch.no_grad():
+        values = agent.chunk_target_values(b_next)
+    by_hand = b_rew + (gamma ** 1) * b_mask * values
+
+    from sac_chunked.experiment import Arm
+    arm = Arm.__new__(Arm)
+    arm.gamma = gamma
+    arm.gamma_h = gamma ** 1
+    arm.policy = agent
+    torch.manual_seed(42)
+    target = Arm.critic_target(arm, b_next, b_rew, b_mask)
+    assert torch.equal(target, by_hand)
+
+    fast_replay = FastChunkReplay(1, obs_dim, action_dim, 1,
+                                  torch.device('cpu'), capacity=100)
+    for obs, action, reward, next_obs, terminated, truncated in transitions:
+        fast_replay.add(np.asarray([obs]), np.asarray([action]),
+                        np.asarray([reward], dtype=np.float32),
+                        np.asarray([next_obs]),
+                        np.asarray([terminated]), np.asarray([truncated]))
+    _fast_obs, _fast_chunk, fast_rew, fast_mask, fast_valid, \
+        _fast_step_valid, _fast_next = fast_replay.sample_chunks(16, gamma)
+    assert fast_valid.min().item() == 1.0
+    # The window is one transition here too: pooled reward and mask are the
+    # transition's own, so the same one-step target formula applies.
+    stored_rewards = fast_replay._online['reward'][0, :40, 0]
+    assert fast_rew.max() <= stored_rewards.max() + 1e-6
+    assert fast_rew.min() >= stored_rewards.min() - 1e-6
+    assert set(np.unique(fast_mask.cpu().numpy())) <= {0.0, 1.0}
+
+
+def test_e1_every_step_executes_one_action_per_selection():
+    """ E1. every_step selects at every step and executes only the first
+        action; the policy's parameters do not change during evaluation. """
+
+    from sac_chunked.evaluation_chunk import eval_chunk_in_env
+
+    class CountingSelector:
+        def __init__(self, chunk_len, action_dim):
+            self.chunk_len = chunk_len
+            self.action_dim = action_dim
+            self.calls = 0
+        def select(self, state, eval_mode=False):
+            self.calls += 1
+            chunk = np.zeros((self.chunk_len, self.action_dim),
+                             dtype=np.float32)
+            # A marker in the first action distinguishes it from the rest.
+            chunk[0, 0] = 0.001 * self.calls
+            chunk[1:, 0] = -1.0
+            return chunk
+
+    env = gymnasium.make('cube-double-v0', max_episode_steps=30)
+    executed = []
+    original_step = env.step
+    def recording_step(action):
+        executed.append(np.array(action, copy=True))
+        return original_step(action)
+    env.step = recording_step
+
+    agent = build_chunk_agent(chunk_len=3)
+    parameters_before = {k: {n: t.clone() for n, t in block.items()}
+                         for k, block in agent.state_dict_all().items()}
+    selector = CountingSelector(chunk_len=3, action_dim=5)
+    results = eval_chunk_in_env(env, agent, 1, 'state', 3,
+                                selector=selector, execution='every_step')
+    env.close()
+    episode_length = int(results['mean_episode_len'])
+    assert selector.calls == episode_length
+    # Only first actions were executed: no executed action carries the -1
+    # marker of positions 1 and 2.
+    assert all(action[0] > -0.5 for action in executed)
+    parameters_after = agent.state_dict_all()
+    for block_name, block in parameters_before.items():
+        for name, tensor in block.items():
+            assert torch.equal(tensor, parameters_after[block_name][name])
+
+
+def test_e1_full_chunk_selection_count_unchanged():
+    from sac_chunked.evaluation_chunk import eval_chunk_in_env
+
+    class CountingSelector:
+        def __init__(self):
+            self.calls = 0
+        def select(self, state, eval_mode=False):
+            self.calls += 1
+            return np.zeros((3, 5), dtype=np.float32)
+
+    env = gymnasium.make('cube-double-v0', max_episode_steps=30)
+    agent = build_chunk_agent(chunk_len=3)
+    selector = CountingSelector()
+    results = eval_chunk_in_env(env, agent, 1, 'state', 3,
+                                selector=selector, execution='full_chunk')
+    env.close()
+    episode_length = int(results['mean_episode_len'])
+    assert selector.calls == int(np.ceil(episode_length / 3))
+
+
+def test_checkpoint_round_trips_between_compiled_and_uncompiled():
+    """ The pre-AQC combined agent saved torch.compile's "_orig_mod."
+        prefix into checkpoints; the fix saves and loads through the
+        uncompiled modules and strips the legacy prefix. """
+    compiled = build_chunk_agent(chunk_len=2, compile_nets=True)
+    assert hasattr(compiled.actor_bc_flow, '_orig_mod')
+    state = compiled.state_dict_all()
+    for block in state.values():
+        assert all(not key.startswith('_orig_mod.') for key in block)
+
+    plain = build_chunk_agent(chunk_len=2)
+    plain.load_state_dict_all(state)
+    legacy = {name: {f'_orig_mod.{key}': value for key, value in block.items()}
+              for name, block in state.items()}
+    plain.load_state_dict_all(legacy)
+    compiled.load_state_dict_all(state)

@@ -262,7 +262,8 @@ def run(config, arm_cls):
     def run_eval(step, n_updates):
         results = eval_chunk_in_env(
             env, arm.policy, general.eval_episodes, OBS_KEY, chunk_len,
-            eef_slice=eef_slice, record_video=use_wandb, selector=arm.selector)
+            eef_slice=eef_slice, record_video=use_wandb, selector=arm.selector,
+            execution=config.eval.execution)
         print(f'step {step:7d} | return {results["mean_return"]:.2f} | '
               f'success {results["success_rate"]:.2f} | '
               f'coherence {results["coherence"]:.4f} | '

@@ -1,6 +1,22 @@
 import torch
 import torch.nn as nn
 
+def uncompiled_module(net):
+    """ torch.compile wraps a module and prefixes its state_dict keys with
+        "_orig_mod."; checkpoints read and write the wrapped module so a
+        checkpoint from a compiled agent loads into an uncompiled one and
+        the reverse. """
+    return getattr(net, '_orig_mod', net)
+
+
+def without_compile_prefix(state):
+    """ Checkpoints written before uncompiled_module carry "_orig_mod." on
+        every key when the net was compiled. """
+    prefix = '_orig_mod.'
+    return {(key[len(prefix):] if key.startswith(prefix) else key): value
+            for key, value in state.items()}
+
+
 def _reference_init(linear):
     """ utils/networks.py default_init: variance_scaling(1.0, 'fan_avg',
         'uniform'), which is exactly Xavier/Glorot uniform, with flax Dense's
@@ -446,14 +462,18 @@ class ChunkAgent:
 
     def state_dict_all(self):
         return {
-            'actor_bc_flow': self.actor_bc_flow.state_dict(),
-            'actor_onestep_flow': self.actor_onestep_flow.state_dict(),
-            'critic': self.critic.state_dict(),
-            'critic_target': self.critic_target.state_dict(),
+            'actor_bc_flow': uncompiled_module(self.actor_bc_flow).state_dict(),
+            'actor_onestep_flow': uncompiled_module(self.actor_onestep_flow).state_dict(),
+            'critic': uncompiled_module(self.critic).state_dict(),
+            'critic_target': uncompiled_module(self.critic_target).state_dict(),
         }
 
     def load_state_dict_all(self, state):
-        self.actor_bc_flow.load_state_dict(state['actor_bc_flow'])
-        self.actor_onestep_flow.load_state_dict(state['actor_onestep_flow'])
-        self.critic.load_state_dict(state['critic'])
-        self.critic_target.load_state_dict(state['critic_target'])
+        uncompiled_module(self.actor_bc_flow).load_state_dict(
+            without_compile_prefix(state['actor_bc_flow']))
+        uncompiled_module(self.actor_onestep_flow).load_state_dict(
+            without_compile_prefix(state['actor_onestep_flow']))
+        uncompiled_module(self.critic).load_state_dict(
+            without_compile_prefix(state['critic']))
+        uncompiled_module(self.critic_target).load_state_dict(
+            without_compile_prefix(state['critic_target']))

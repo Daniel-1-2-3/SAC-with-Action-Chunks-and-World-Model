@@ -46,6 +46,22 @@ defaults:
     execution_sigma: 0.0
     seed_offset: 20261
 
+  # Evaluation execution mode and the standalone final evaluation
+  # (evaluate_final.py). 'full_chunk' executes a selected chunk to its end
+  # before the next selection (today's behaviour); 'every_step' selects
+  # with the normal combined rule at EVERY step and executes only the first
+  # action. Evaluation only -- training never reads this.
+  eval:
+    execution: full_chunk
+    # evaluate_final.py: episodes, the reset seed of episode e is
+    # reset_seed_base + e (the same in every run, so comparisons pair), the
+    # checkpoint to load and where to write the JSON ('' = next to the
+    # checkpoint, named by the execution mode).
+    final_episodes: 200
+    reset_seed_base: 777000
+    checkpoint: ''
+    out_path: ''
+
   # ---------------------------------------------------------------------
   # QC-FQL, ported from github.com/ColinQiyangLi/qc (agents/acfql.py,
   # actor_type=distill-ddpg). Shared by EVERY arm.

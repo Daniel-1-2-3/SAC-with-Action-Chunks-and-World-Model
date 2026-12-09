@@ -10,7 +10,8 @@ EVAL_CSV_FIELDS = [
 ]
 
 def eval_chunk_in_env(env, policy, num_episodes, obs_key, chunk_len,
-                      eef_slice=(0, 3), record_video=False, selector=None):
+                      eef_slice=(0, 3), record_video=False, selector=None,
+                      execution='full_chunk', reset_seeds=None):
     """ Chunked evaluation.
 
         The actor is queried once every chunk_len steps and the chunk is
@@ -22,7 +23,14 @@ def eval_chunk_in_env(env, policy, num_episodes, obs_key, chunk_len,
         behavior -- whatever ranks the candidate chunks in that arm -- not the
         bare policy. With select_n<=1 the selector is a pass-through and this
         is identical to the bare-policy path. Selection is stateless in both
-        arms, so evaluation needs no per-step bookkeeping. """
+        arms, so evaluation needs no per-step bookkeeping.
+
+        execution='every_step' selects a fresh chunk at EVERY step with the
+        same rule and executes only its first action; evaluation only,
+        training never comes through here.
+
+        reset_seeds: one reset seed per episode (evaluate_final.py pairs
+        episodes across runs with these); None keeps the unseeded resets. """
     returns, successes, lengths, coherences = [], [], [], []
     frames = []
 
@@ -37,7 +45,10 @@ def eval_chunk_in_env(env, policy, num_episodes, obs_key, chunk_len,
             record_video = False
 
     for ep in range(num_episodes):
-        obs, info = env.reset()
+        if reset_seeds is not None:
+            obs, info = env.reset(seed=int(reset_seeds[ep]))
+        else:
+            obs, info = env.reset()
         done = False
         ep_return = 0.0
         ep_success = False
@@ -53,7 +64,7 @@ def eval_chunk_in_env(env, policy, num_episodes, obs_key, chunk_len,
             state = extract_state(obs, obs_key)
             eef_track.append(state[0][eef_slice[0]:eef_slice[1]])
 
-            if chunk_pos >= chunk_len:
+            if execution == 'every_step' or chunk_pos >= chunk_len:
                 if selector is not None:
                     chunk = selector.select(state[0], eval_mode=True)
                 else:
@@ -87,6 +98,8 @@ def eval_chunk_in_env(env, policy, num_episodes, obs_key, chunk_len,
         'success_rate': float(np.mean(successes)),
         'coherence': float(np.mean(coherences)),
         'mean_episode_len': float(np.mean(lengths)),
+        'episode_returns': [float(r) for r in returns],
+        'episode_successes': [float(s) for s in successes],
         'video': video,
     }
 
