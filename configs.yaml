@@ -19,10 +19,12 @@ defaults:
     # Latent-model checkpoint to load (model arms only; none in this tree). '' = train from
     # scratch alongside the policy.
     model_ckpt: ''
-    # Folder holding recollected offline datasets (the noise test). null
-    # keeps the normal OGBench download cache. A folder must hold the same
-    # file names the cache would ({dataset}.npz and {dataset}-val.npz).
-    dataset_path: null
+    # Folder holding recollected offline datasets (the noise test). ''
+    # keeps the normal OGBench download cache (a null default would make
+    # the flag parser reject any string given on the command line). A
+    # folder must hold the same file names the cache would
+    # ({dataset}.npz and {dataset}-val.npz).
+    dataset_path: ''
     seed_from_offline: True
     # QC main.py protocol: offline gradient updates on the static dataset,
     # then online interaction. Every number in the QC paper uses this.

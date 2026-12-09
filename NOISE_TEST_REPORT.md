@@ -49,7 +49,11 @@ New:
 
 Changed (two lines each):
 - `configs.yaml` — new keys: `noise.execution_sigma` 0.0,
-  `noise.seed_offset` 20261, `general.dataset_path` null,
+  `noise.seed_offset` 20261, `general.dataset_path` '' (the empty default keeps
+  the download cache; a null default made the flag parser infer NoneType
+  and reject any string from the command line -- found on the pod,
+  fixed, with a test that parses the flag through both engines'
+  load_config),
   `eval.execution` full_chunk (+ `eval.final_episodes`,
   `eval.reset_seed_base`, `eval.checkpoint`, `eval.out_path` for
   `evaluate_final.py`), `general.offline_save_every` 0,

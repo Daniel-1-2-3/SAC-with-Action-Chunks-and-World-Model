@@ -564,3 +564,17 @@ def test_a1_early_offline_gap_warning(tmp_path):
     output = run_analysis(tmp_path)
     assert 'WARNING' in output
     assert 'task1' in output
+
+
+def test_dataset_path_parses_from_the_command_line():
+    """ The pod crash: a null default made the flag parser infer NoneType
+        and reject any string. Both engines must accept the key from the
+        command line and keep a falsy default (the code does
+        `general.dataset_path or None`). """
+    from fast.experiment import load_config as fast_load_config
+    from sac_chunked.experiment import load_config
+    argv = ['--general.dataset_path=/some/folder']
+    assert load_config(REPO, argv).general.dataset_path == '/some/folder'
+    assert fast_load_config(argv).general.dataset_path == '/some/folder'
+    assert not load_config(REPO, []).general.dataset_path
+    assert not fast_load_config([]).general.dataset_path
