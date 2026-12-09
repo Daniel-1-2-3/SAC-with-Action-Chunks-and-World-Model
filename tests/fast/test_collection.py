@@ -60,7 +60,7 @@ def collect_old(num_steps):
 
 
 def collect_fast(num_steps, action_dim):
-    pool = EnvironmentWorkers(ENV_NAME, 1)
+    pool = EnvironmentWorkers(ENV_NAME, 1, 0.0, [0], None)
     pool.seed_action_spaces([0])
     replay = FastChunkReplay(1, pool.observation_shape[0], action_dim, CL,
                              torch.device('cpu'), capacity=num_steps + 10)

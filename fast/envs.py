@@ -18,13 +18,16 @@ import os
 import numpy as np
 
 
-def _worker(connection, env_name, worker_index):
+def _worker(connection, env_name, worker_index, execution_sigma, noise_seed,
+            dataset_folder):
     os.environ.setdefault('MUJOCO_GL', 'egl')
+    from helpers.execution_noise import ExecutionNoiseWrapper
     from helpers.ogbench_methods import OGBenchMethods
     import ogbench
-    train_path, _ = OGBenchMethods.ensure_datasets(env_name)
+    train_path, _ = OGBenchMethods.ensure_datasets(env_name, dataset_folder)
     env, _, _ = ogbench.make_env_and_datasets(
         env_name, dataset_path=train_path, render_mode='rgb_array')
+    env = ExecutionNoiseWrapper(env, execution_sigma, noise_seed)
     try:
         connection.send(('ready', (env.observation_space.shape,
                                    env.action_space.shape)))
@@ -62,7 +65,10 @@ def _worker(connection, env_name, worker_index):
 class EnvironmentWorkers:
     """ A pool of environment worker processes with batched commands. """
 
-    def __init__(self, env_name, count):
+    def __init__(self, env_name, count, execution_sigma, noise_seeds,
+                 dataset_folder):
+        """ noise_seeds: one dedicated seed per worker for its
+            ExecutionNoiseWrapper generator (length count). """
         self.count = int(count)
         context = mp.get_context('spawn')
         self._connections = []
@@ -70,7 +76,10 @@ class EnvironmentWorkers:
         for index in range(self.count):
             parent, child = context.Pipe()
             process = context.Process(target=_worker,
-                                      args=(child, env_name, index),
+                                      args=(child, env_name, index,
+                                            float(execution_sigma),
+                                            int(noise_seeds[index]),
+                                            dataset_folder),
                                       daemon=True)
             process.start()
             child.close()

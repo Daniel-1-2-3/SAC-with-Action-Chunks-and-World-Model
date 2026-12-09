@@ -135,7 +135,8 @@ def run(config, arm_cls):
 
     # Dataset once, shared by every seed; the loader's environment is only
     # needed for the reward relabeling and closes right after.
-    env, train_dataset, _ = OGBenchMethods.load_ogbench(general.env_name)
+    env, train_dataset, _ = OGBenchMethods.load_ogbench(
+        general.env_name, dataset_folder=general.dataset_path or None)
     obs_dim = env.observation_space.shape[0]
     action_dim = env.action_space.shape[0]
     env.close()
@@ -168,7 +169,13 @@ def run(config, arm_cls):
     eval_pool = None
     eval_count = 0
 
-    train_pool = EnvironmentWorkers(general.env_name, num_seeds)
+    # Each training environment's noise generator is seeded from its own
+    # agent seed, so a seed's environment noise does not depend on which
+    # seeds share the process.
+    train_pool = EnvironmentWorkers(
+        general.env_name, num_seeds, config.noise.execution_sigma,
+        [seed_value + config.noise.seed_offset for seed_value in seeds],
+        general.dataset_path or None)
     train_pool.seed_action_spaces(seeds)
 
     def pull_step_metrics(step_metrics):
@@ -211,7 +218,15 @@ def run(config, arm_cls):
         if eval_pool is None:
             pool_size = min(int(engine.env_workers),
                             num_seeds * general.eval_episodes)
-            eval_pool = EnvironmentWorkers(general.env_name, max(pool_size, 1))
+            # Evaluation workers get their own noise seeds, independent of
+            # the agent seeds: evaluation episodes at a noise level then see
+            # the same noise streams in every run, which pairs comparisons.
+            eval_pool = EnvironmentWorkers(
+                general.env_name, max(pool_size, 1),
+                config.noise.execution_sigma,
+                [config.noise.seed_offset + 1000003 + index
+                 for index in range(max(pool_size, 1))],
+                general.dataset_path or None)
         record_video = any(logger.use_wandb for logger in loggers)
         results = evaluate_parallel(
             eval_pool, arm.agent, seeds, general.eval_episodes, chunk_len,

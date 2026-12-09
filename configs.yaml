@@ -19,6 +19,10 @@ defaults:
     # Latent-model checkpoint to load (model arms only; none in this tree). '' = train from
     # scratch alongside the policy.
     model_ckpt: ''
+    # Folder holding recollected offline datasets (the noise test). null
+    # keeps the normal OGBench download cache. A folder must hold the same
+    # file names the cache would ({dataset}.npz and {dataset}-val.npz).
+    dataset_path: null
     seed_from_offline: True
     # QC main.py protocol: offline gradient updates on the static dataset,
     # then online interaction. Every number in the QC paper uses this.
@@ -30,6 +34,17 @@ defaults:
     save_every: 10000
     eval_every: 10000
     eval_episodes: 20
+
+  # Execution noise (helpers/execution_noise.py): the motors add Gaussian
+  # noise with this standard deviation to every executed action, clipped to
+  # the action bounds. Recorded actions stay the commanded ones, so the
+  # dynamics look random to the agent. 0.0 is an exact pass-through. The
+  # wrapper's generator is seeded with run seed + seed_offset (plus a
+  # per-environment term in the fast engine), never from the agent's,
+  # replay's or environment's streams.
+  noise:
+    execution_sigma: 0.0
+    seed_offset: 20261
 
   # ---------------------------------------------------------------------
   # QC-FQL, ported from github.com/ColinQiyangLi/qc (agents/acfql.py,

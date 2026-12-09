@@ -39,7 +39,18 @@ class OGBenchMethods:
         print()
 
     @staticmethod
-    def ensure_datasets(env_name: str):
+    def ensure_datasets(env_name: str, dataset_folder=None):
+        if dataset_folder:
+            dataset_name = OGBenchMethods.get_dataset_file_name(env_name)
+            train_path = os.path.join(dataset_folder, f"{dataset_name}.npz")
+            val_path = os.path.join(dataset_folder, f"{dataset_name}-val.npz")
+            for path in (train_path, val_path):
+                if not os.path.exists(path):
+                    raise FileNotFoundError(
+                        f"general.dataset_path points at {dataset_folder} "
+                        f"but {path} does not exist")
+            return train_path, val_path
+
         cache_dir = os.path.join(os.path.expanduser("~"), ".ogbench", "data")
         os.makedirs(cache_dir, exist_ok=True)
 
@@ -63,8 +74,10 @@ class OGBenchMethods:
         return train_path, val_path
 
     @staticmethod
-    def load_ogbench(env_name: str, render_mode: str = "rgb_array"):
-        train_path, val_path = OGBenchMethods.ensure_datasets(env_name)
+    def load_ogbench(env_name: str, render_mode: str = "rgb_array",
+                     dataset_folder=None):
+        train_path, val_path = OGBenchMethods.ensure_datasets(
+            env_name, dataset_folder)
 
         env, train_dataset, val_dataset = ogbench.make_env_and_datasets(
             env_name,

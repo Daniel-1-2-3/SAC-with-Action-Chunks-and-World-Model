@@ -84,7 +84,7 @@ def main():
         critic_target_tau=chunk.critic_target_tau, ensemble=chunk.ensemble,
         alpha=chunk.alpha, flow_steps=chunk.flow_steps, q_agg=chunk.q_agg)
     new_agent.load_state_dict_all(0, state)
-    pool = EnvironmentWorkers(env_name, 4)
+    pool = EnvironmentWorkers(env_name, 4, 0.0, [0, 1, 2, 3], None)
     started = time.time()
     new = evaluate_parallel(pool, new_agent, [0], episodes, chunk_len,
                             action_dim, eef_slice, eval_index=0,

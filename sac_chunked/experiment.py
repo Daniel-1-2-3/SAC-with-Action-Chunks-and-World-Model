@@ -51,14 +51,23 @@ def prefixed(d, default_prefix):
 
 # --------------------------------------------------------------------- env
 
-def build_env(general, seed):
-    """ (env, offline_dataset), OGBench. """
+def build_env(general, noise, seed):
+    """ (env, offline_dataset), OGBench. The environment is wrapped in
+        ExecutionNoiseWrapper, so evaluation and online training both see
+        the configured execution noise (an exact pass-through at 0.0). """
+    from helpers.execution_noise import ExecutionNoiseWrapper
     from helpers.ogbench_methods import OGBenchMethods
     import ogbench
+    dataset_folder = general.dataset_path or None
     if general.seed_from_offline:
-        env, train_dataset, _ = OGBenchMethods.load_ogbench(general.env_name)
-        return env, train_dataset
-    return ogbench.make_env_and_datasets(general.env_name, env_only=True), None
+        env, train_dataset, _ = OGBenchMethods.load_ogbench(
+            general.env_name, dataset_folder=dataset_folder)
+    else:
+        env = ogbench.make_env_and_datasets(general.env_name, env_only=True)
+        train_dataset = None
+    env = ExecutionNoiseWrapper(env, noise.execution_sigma,
+                                seed + noise.seed_offset)
+    return env, train_dataset
 
 
 # --------------------------------------------------------------------- arm
@@ -214,7 +223,7 @@ def run(config, arm_cls):
             with open(metrics_path, 'a') as f:
                 f.write(json.dumps(row) + '\n')
 
-    env, train_dataset = build_env(general, config.seed)
+    env, train_dataset = build_env(general, config.noise, config.seed)
     env.action_space.seed(config.seed)
     obs_dim = env.observation_space.shape[0]
     action_dim = env.action_space.shape[0]
