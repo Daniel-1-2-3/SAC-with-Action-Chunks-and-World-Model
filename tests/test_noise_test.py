@@ -530,3 +530,37 @@ def test_a1_analysis_blind_execution_branch(tmp_path):
     line2 = next(l for l in output.splitlines() if l.startswith('2.'))
     assert line2.endswith('YES')
     assert 'running chunks blind at test time' in output
+
+
+def write_training_eval_log(run_dir, chunk_len, success_by_step):
+    run_dir.mkdir(parents=True, exist_ok=True)
+    with open(run_dir / 'eval_log.csv', 'w') as handle:
+        handle.write('arm,env,seed,chunk_len,env_step,gradient_updates,'
+                     'mean_return,success_rate,coherence,mean_episode_len,'
+                     'wall_time_s\n')
+        handle.writelines(f'combined,env,1,{chunk_len},{step},0,0.0,'
+                         f'{success},0.0,0.0,0.0\n' for step, success in success_by_step)
+
+
+def test_a1_early_offline_gap_warning(tmp_path):
+    generator = np.random.default_rng(11)
+    write_synthetic_runs(tmp_path, '0.00', (0.80, 0.75, 0.50), generator)
+    write_synthetic_runs(tmp_path, '0.20', (0.50, 0.48, 0.45), generator)
+    for seed in (1, 2, 3):
+        write_training_eval_log(
+            tmp_path / f'noise0.00_chunk5_seed{seed}', 5,
+            [(300000, 0.4), (500000, 0.6)])
+        write_training_eval_log(
+            tmp_path / f'noise0.00_chunk1_seed{seed}', 1,
+            [(300000, 0.2), (500000, 0.3)])
+    output = run_analysis(tmp_path)
+    assert 'Early offline gap at noise 0.00: +0.200 at 300k' in output
+    assert 'WARNING' not in output
+
+    for seed in (1, 2, 3):
+        write_training_eval_log(
+            tmp_path / f'noise0.00_chunk5_seed{seed}', 5,
+            [(300000, 0.2), (500000, 0.3)])
+    output = run_analysis(tmp_path)
+    assert 'WARNING' in output
+    assert 'task1' in output

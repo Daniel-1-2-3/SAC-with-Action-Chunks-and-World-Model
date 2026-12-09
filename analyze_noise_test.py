@@ -20,6 +20,7 @@
         --noise_levels=0.00,0.10,0.20 --luck_root=/workspace/noise_data
 """
 
+import csv
 import json
 import os
 import pathlib
@@ -59,6 +60,50 @@ def load_successes(runs_root, level, chunk_len, seeds, execution):
                              f'expected {episodes}')
         rows.append(successes)
     return np.stack(rows)
+
+
+def training_success_at(runs_root, level, chunk_len, seed, step):
+    """ success_rate at one periodic evaluation step, from the training
+        run's eval_log.csv (either engine's folder layout). """
+    base = pathlib.Path(runs_root)
+    candidates = [
+        base / f'noise{level}_chunk{chunk_len}_seed{seed}' / 'eval_log.csv',
+        base / f'noise{level}_chunk{chunk_len}' / f's{seed}' / 'eval_log.csv',
+    ]
+    for path in candidates:
+        if path.exists():
+            with open(path) as handle:
+                for row in csv.DictReader(handle):
+                    if int(row['env_step']) == step:
+                        return float(row['success_rate'])
+    return None
+
+
+def early_offline_gap_warning(runs_root, level, seeds):
+    """ The sigma-0 chunk-5 minus chunk-1 success gap at the 300k and 500k
+        evaluations. Not positive at either -> the task may not be able to
+        show a drop; recommend task1 (per the QC plot data, the one
+        cube-double task where chunking also helps the best-of-N variant). """
+    gaps = {}
+    for step in (300000, 500000):
+        chunk5 = [training_success_at(runs_root, level, 5, seed, step)
+                  for seed in seeds]
+        chunk1 = [training_success_at(runs_root, level, 1, seed, step)
+                  for seed in seeds]
+        if any(value is None for value in chunk5 + chunk1):
+            print(f'(no {step:,}-step evaluations found for noise {level}: '
+                  f'the early-gap check was skipped)')
+            return
+        gaps[step] = float(np.mean(chunk5) - np.mean(chunk1))
+    print(f'Early offline gap at noise {level}: '
+          f'{gaps[300000]:+.3f} at 300k, {gaps[500000]:+.3f} at 500k.')
+    if gaps[300000] <= 0.0 or gaps[500000] <= 0.0:
+        print('WARNING: the chunk-5 minus chunk-1 gap at noise '
+              f'{level} is not positive at these evaluations. This task may '
+              'not be able to show a drop; a rerun on '
+              'cube-double-play-singletask-task1-v0 is recommended (the one '
+              'cube-double task where chunking also helps the best-of-N '
+              'variant in the QC plot data).')
 
 
 def advantage_samples(chunked, single, seed_draws, episode_draws):
@@ -153,6 +198,8 @@ def main(_):
         else:
             print('   The every-step advantage does not drop: the loss '
                   'comes from running chunks blind at test time.')
+
+    early_offline_gap_warning(runs_root, first, seeds)
 
     if FLAGS.luck_root:
         print('4. Luck at each level (context only, not evidence):')

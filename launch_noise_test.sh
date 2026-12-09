@@ -3,7 +3,7 @@ set -e
 [ -n "$2" ] || { echo "usage: bash launch_noise_test.sh SIGMA_A SIGMA_B"; exit 1; }
 SIGMA_A=$(printf '%.2f' "$1")
 SIGMA_B=$(printf '%.2f' "$2")
-ENV=${ENV:-cube-double-play-singletask-task1-v0}
+ENV=${ENV:-cube-double-play-singletask-task5-v0}
 [ -f train_combined.py ] || { echo "run this from the repository folder"; exit 1; }
 git log --oneline -1
 mountpoint -q /workspace || echo "WARNING: /workspace is not a mount point"
