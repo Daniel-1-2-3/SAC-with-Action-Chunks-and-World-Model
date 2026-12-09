@@ -17,13 +17,29 @@
     applies the same rule -- cubes within 4 cm of their mocap targets --
     to the replayed pre-action states.
 
+    When the dataset folder holds the targets sidecar that
+    collect_noisy_data.py writes, DIRECTIONAL luck is reported too:
+
+      directional luck = distance(replayed end state, the policy's target
+                         at the window's end)
+                       - distance(recorded end state, that target)
+
+    for the end effector (against the plan waypoint) and for the one cube
+    the oracle was moving (against its destination; only windows where
+    that cube stays the same through the window). Positive means the
+    recorded data ends closer to where the policy was steering than the
+    same actions do open loop -- the direction of the bias, where the
+    plain end-state distance only measures spread.
+
     At --execution_sigma=0 the replays are deterministic and this doubles
-    as check S1: rewards must replay exactly, positions within a small
-    floor. The floor is not zero because the environment's controller reads
-    the effector pose as the last physics substep left it (one substep
-    stale), while set_state recomputes it fresh; the intermediate substep
-    state is not in the dataset, so it cannot be restored. Measured effect:
-    rewards exact, end positions within about a millimetre over five steps.
+    as check S1: positions replay within a small floor, and rewards replay
+    exactly EXCEPT where a cube sits within that floor of the 4 cm success
+    boundary, which can flip its placed test (counted in the output). The
+    floor is not zero because the environment's controller reads the
+    effector pose as the last physics substep left it (one substep stale),
+    while set_state recomputes it fresh; the intermediate substep state is
+    not in the dataset, so it cannot be restored. Measured floor: under a
+    millimetre over five steps.
 
       python measure_luck.py --dataset_folder=DIR \
         --env_name=cube-double-play-singletask-v0 --execution_sigma=0.1
@@ -132,6 +148,19 @@ def main(_):
         effector = inner._data.site_xpos[inner._pinch_site_id].copy()
         return cubes, effector
 
+    # The sidecar written by collect_noisy_data.py: the scripted policy's
+    # targets per pre-step state. load_dataset drops the last row of each
+    # episode, so the same mask aligns the sidecar to the loaded arrays.
+    targets_path = train_path.replace('.npz', '-targets.npz')
+    sidecar = None
+    if os.path.exists(targets_path):
+        raw_terminals = np.load(train_path)['terminals']
+        keep = ~raw_terminals.astype(bool)
+        with np.load(targets_path) as sidecar_file:
+            sidecar = {key: sidecar_file[key][keep] for key in sidecar_file}
+    else:
+        print(f'no sidecar at {targets_path}: directional luck skipped')
+
     qpos = train['qpos'].astype(np.float64)
     qvel = train['qvel'].astype(np.float64)
     rows = []
@@ -145,7 +174,24 @@ def main(_):
             recorded_cubes - start_cubes, axis=1).max()
             > FLAGS.cube_move_threshold)
 
+        # Directional luck inputs: the targets prevailing at the window's
+        # end state. The cube part uses the one cube the oracle was moving
+        # and only when that stays the same cube through the window.
+        effector_target = None
+        moving_block = None
+        destination = None
+        if sidecar is not None:
+            effector_target = sidecar['effector_target'][start + length]
+            if not np.isfinite(effector_target).all():
+                effector_target = None
+            window_blocks = sidecar['target_block'][start:start + length + 1]
+            if (window_blocks == window_blocks[0]).all():
+                moving_block = int(window_blocks[0])
+                destination = \
+                    sidecar['target_block_destination'][start + length]
+
         replayed_rewards, cube_distances, effector_distances = [], [], []
+        effector_target_distances, block_destination_distances = [], []
         for _ in range(FLAGS.num_replays):
             inner.set_state(qpos[start], qvel[start])
             reward_sum = 0.0
@@ -158,16 +204,34 @@ def main(_):
                 replayed_cubes - recorded_cubes, axis=1).mean()))
             effector_distances.append(float(np.linalg.norm(
                 replayed_effector - recorded_effector)))
+            if effector_target is not None:
+                effector_target_distances.append(float(np.linalg.norm(
+                    replayed_effector - effector_target)))
+            if moving_block is not None:
+                block_destination_distances.append(float(np.linalg.norm(
+                    replayed_cubes[moving_block] - destination)))
+        directional_effector = None
+        if effector_target is not None:
+            directional_effector = float(
+                np.mean(effector_target_distances)
+                - np.linalg.norm(recorded_effector - effector_target))
+        directional_cube = None
+        if moving_block is not None:
+            directional_cube = float(
+                np.mean(block_destination_distances)
+                - np.linalg.norm(recorded_cubes[moving_block] - destination))
         rows.append({
             'reward_luck': recorded_reward - float(np.mean(replayed_rewards)),
             'end_state_luck_cubes': float(np.mean(cube_distances)),
             'end_state_luck_effector': float(np.mean(effector_distances)),
+            'directional_luck_effector': directional_effector,
+            'directional_luck_moving_cube': directional_cube,
             'cube_moved': cube_moved,
         })
     environment.close()
 
     def block(selected):
-        return {
+        out = {
             'count': len(selected),
             'reward_luck': summarize([r['reward_luck'] for r in selected]),
             'end_state_luck_cubes_m': summarize(
@@ -175,6 +239,13 @@ def main(_):
             'end_state_luck_effector_m': summarize(
                 [r['end_state_luck_effector'] for r in selected]),
         }
+        for key in ('directional_luck_effector',
+                    'directional_luck_moving_cube'):
+            values = [r[key] for r in selected if r[key] is not None]
+            if values:
+                out[f'{key}_m'] = summarize(values)
+                out[f'{key}_m']['count'] = len(values)
+        return out
 
     moving = [r for r in rows if r['cube_moved']]
     result = {
@@ -192,6 +263,11 @@ def main(_):
         result['s1_exact_replay'] = {
             'reward_luck_max_abs': float(
                 np.abs([r['reward_luck'] for r in rows]).max()),
+            # A nonzero here is a cube sitting within the replay floor of
+            # the 4 cm success boundary, not randomness: the floor can
+            # flip the placed/not-placed test for that cube.
+            'windows_with_nonzero_reward_luck': int(sum(
+                1 for r in rows if r['reward_luck'] != 0.0)),
             'end_state_floor_cubes_max_m': float(
                 np.max([r['end_state_luck_cubes'] for r in rows])),
             'end_state_floor_effector_max_m': float(
@@ -216,6 +292,14 @@ def main(_):
                 [r['end_state_luck_cubes'] for r in selected])))
             print(line('end-state luck effector [m]', summarize(
                 [r['end_state_luck_effector'] for r in selected])))
+            for key, name in (
+                    ('directional_luck_effector',
+                     'directional effector [m]'),
+                    ('directional_luck_moving_cube',
+                     'directional moving cube [m]')):
+                values = [r[key] for r in selected if r[key] is not None]
+                if values:
+                    print(line(f'{name} ({len(values)})', summarize(values)))
     if 's1_exact_replay' in result:
         print('S1:', result['s1_exact_replay'])
     print(f'Saved: {output_path}')

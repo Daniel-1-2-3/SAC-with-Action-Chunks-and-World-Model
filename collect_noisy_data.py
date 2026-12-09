@@ -93,8 +93,14 @@ def main(_):
     np.random.seed(FLAGS.seed)
     env.action_space.seed(FLAGS.seed)
 
-    # Collect data.
+    # Collect data. `targets` is the sidecar: the scripted policy's current
+    # targets at each pre-step state (never part of the training npz) --
+    # the plan waypoint the next action steers the effector toward, which
+    # cube the oracle is placing, and that cube's destination. The
+    # directional luck measurement compares replayed and recorded end
+    # states against these.
     dataset = defaultdict(list)
+    targets = defaultdict(list)
     total_steps = 0
     total_train_steps = 0
     attempted_tasks = 0
@@ -127,11 +133,24 @@ def main(_):
 
         agent = agents[info['privileged/target_task']]
         agent.reset(ob, info)
+        current_target_block = int(info['privileged/target_block'])
+        current_target_block_destination = \
+            np.asarray(info['privileged/target_block_pos'], dtype=np.float32)
 
         done = False
         step = 0
 
         while not done:
+            # The plan waypoint the oracle's next action steers toward,
+            # from the same index arithmetic as PlanOracle.select_action.
+            if oracle_type == 'plan':
+                plan_index = int((info['time'][0] - agent._t_init + 1e-7)
+                                 // agent._env_dt)
+                plan_index = min(plan_index, len(agent._plan) - 1)
+                effector_target = np.asarray(agent._plan[plan_index][:3],
+                                             dtype=np.float32)
+            else:
+                effector_target = np.full(3, np.nan, dtype=np.float32)
             if np.random.rand() < FLAGS.p_random_action:
                 # Sample a random action.
                 action = env.action_space.sample()
@@ -156,13 +175,19 @@ def main(_):
                 agent_ob, agent_info = env.unwrapped.set_new_target(p_stack=p_stack)
                 agent = agents[agent_info['privileged/target_task']]
                 agent.reset(agent_ob, agent_info)
+                current_target_block = int(agent_info['privileged/target_block'])
+                current_target_block_destination = np.asarray(
+                    agent_info['privileged/target_block_pos'], dtype=np.float32)
 
             dataset['observations'].append(ob)
             dataset['actions'].append(action)
             dataset['terminals'].append(done)
             dataset['qpos'].append(info['prev_qpos'])
             dataset['qvel'].append(info['prev_qvel'])
-
+            targets['effector_target'].append(effector_target)
+            targets['target_block'].append(current_target_block)
+            targets['target_block_destination'].append(
+                current_target_block_destination)
             ob = next_ob
             step += 1
 
@@ -198,6 +223,21 @@ def main(_):
 
     for path, dataset in [(train_path, train_dataset), (val_path, val_dataset)]:
         np.savez_compressed(path, **dataset)
+
+    # The sidecar never enters the training npz files above.
+    target_arrays = {
+        'effector_target': np.array(targets['effector_target'], dtype=np.float32),
+        'target_block': np.array(targets['target_block'], dtype=np.int64),
+        'target_block_destination': np.array(
+            targets['target_block_destination'], dtype=np.float32),
+    }
+    for path, selection in [
+            (train_path.replace('.npz', '-targets.npz'),
+             slice(None, total_train_steps)),
+            (val_path.replace('.npz', '-targets.npz'),
+             slice(total_train_steps, None))]:
+        np.savez_compressed(path, **{key: value[selection]
+                                     for key, value in target_arrays.items()})
 
     summary_path = train_path.replace('.npz', '-collection.json')
     with open(summary_path, 'w') as handle:
