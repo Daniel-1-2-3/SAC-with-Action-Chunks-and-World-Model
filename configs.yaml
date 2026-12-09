@@ -34,6 +34,13 @@ defaults:
     save_every: 10000
     eval_every: 10000
     eval_episodes: 20
+    # The online phase already saves every save_every steps; this adds
+    # periodic saves to the OFFLINE phase (the noise test trains offline
+    # only). 0 keeps today's behaviour: no periodic offline saves.
+    offline_save_every: 0
+    # Upload every saved checkpoint to wandb as a new version of one
+    # artifact per run. Needs wandb enabled; False is today's behaviour.
+    upload_checkpoints: False
 
   # Execution noise (helpers/execution_noise.py): the motors add Gaussian
   # noise with this standard deviation to every executed action, clipped to

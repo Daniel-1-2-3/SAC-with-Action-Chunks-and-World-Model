@@ -291,6 +291,18 @@ def run(config, arm_cls):
             log_dict['eval/video'] = wandb.Video(results['video'], fps=20, format='mp4')
         log(log_dict, step)
 
+    def upload_checkpoints(tag):
+        """ One artifact per run; every upload is a new version of it. """
+        if not (general.upload_checkpoints and use_wandb):
+            return
+        import wandb
+        artifact = wandb.Artifact(
+            (general.run_name or out_dir.name) + '-checkpoints',
+            type='checkpoint')
+        for path in sorted(out_dir.glob(f'*_{tag}.pt')):
+            artifact.add_file(str(path))
+        wandb.log_artifact(artifact)
+
     # ---------------------------------------------------------- offline
     n_updates = 0
     offline_steps = general.num_offline_steps
@@ -312,6 +324,10 @@ def run(config, arm_cls):
         if i % general.eval_every == 0:
             run_eval(i, n_updates)
             env.reset()
+        if general.offline_save_every \
+                and i % general.offline_save_every == 0:
+            arm.save(out_dir, 'latest')
+            upload_checkpoints('latest')
     if offline_steps > 0:
         arm.save(out_dir, 'offline')
         print(f'Offline phase done: {n_updates} policy updates')
@@ -418,6 +434,7 @@ def run(config, arm_cls):
             arm.save(out_dir, 'latest')
 
     arm.save(out_dir, 'final')
+    upload_checkpoints('final')
     env.close()
     if use_wandb:
         import wandb

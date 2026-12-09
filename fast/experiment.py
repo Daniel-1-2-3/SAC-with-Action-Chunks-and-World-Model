@@ -104,6 +104,17 @@ class SeedLogger:
         with open(self.path, 'a') as handle:
             handle.write(json.dumps(row) + '\n')
 
+    def upload_checkpoints(self, out_dir, tag):
+        """ One artifact per seed run; every upload is a new version. """
+        if not self.use_wandb:
+            return
+        import wandb
+        artifact = wandb.Artifact(self.run.name + '-checkpoints',
+                                  type='checkpoint')
+        for path in sorted(out_dir.glob(f'*_{tag}.pt')):
+            artifact.add_file(str(path))
+        self.run.log_artifact(artifact)
+
     def finish(self):
         if self.use_wandb:
             self.run.finish()
@@ -277,6 +288,12 @@ def run(config, arm_cls):
             log_training(metrics, i, n_updates, phase=0)
         if i % general.eval_every == 0:
             run_eval(i, n_updates)
+        if general.offline_save_every \
+                and i % general.offline_save_every == 0:
+            for s, seed_dir in enumerate(seed_dirs):
+                arm.save(seed_dir, 'latest', s)
+                if general.upload_checkpoints:
+                    loggers[s].upload_checkpoints(seed_dir, 'latest')
     if offline_steps > 0:
         for s, seed_dir in enumerate(seed_dirs):
             arm.save(seed_dir, 'offline', s)
@@ -380,6 +397,8 @@ def run(config, arm_cls):
 
     for s, seed_dir in enumerate(seed_dirs):
         arm.save(seed_dir, 'final', s)
+        if general.upload_checkpoints:
+            loggers[s].upload_checkpoints(seed_dir, 'final')
     train_pool.close()
     if eval_pool is not None:
         eval_pool.close()

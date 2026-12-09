@@ -459,3 +459,68 @@ def test_checkpoint_round_trips_between_compiled_and_uncompiled():
               for name, block in state.items()}
     plain.load_state_dict_all(legacy)
     compiled.load_state_dict_all(state)
+
+
+# ------------------------------------------------------------------- A1
+
+def write_synthetic_runs(root, level, probabilities, generator,
+                         episodes=200, seeds=(1, 2, 3)):
+    """ probabilities: (chunk5 full, chunk5 every step, chunk1). """
+    chunk5_full, chunk5_every, chunk1 = probabilities
+    for seed in seeds:
+        for chunk_len, modes in [(5, [('full_chunk', chunk5_full),
+                                      ('every_step', chunk5_every)]),
+                                 (1, [('full_chunk', chunk1)])]:
+            run_dir = root / f'noise{level}_chunk{chunk_len}_seed{seed}'
+            run_dir.mkdir(parents=True, exist_ok=True)
+            for execution, probability in modes:
+                successes = (generator.random(episodes)
+                             < probability).astype(float)
+                payload = {'episode_successes': list(successes),
+                           'episode_returns': list(-successes),
+                           'execution': execution}
+                with open(run_dir / f'final_eval_{execution}.json',
+                          'w') as handle:
+                    json.dump(payload, handle)
+
+
+def run_analysis(root):
+    completed = subprocess.run(
+        [sys.executable, str(REPO / 'analyze_noise_test.py'),
+         f'--runs_root={root}', '--bootstrap_samples=2000'],
+        check=True, cwd=REPO, capture_output=True, text=True)
+    return completed.stdout
+
+
+def test_a1_analysis_detects_a_built_in_drop(tmp_path):
+    generator = np.random.default_rng(7)
+    write_synthetic_runs(tmp_path, '0.00', (0.80, 0.75, 0.50), generator)
+    write_synthetic_runs(tmp_path, '0.20', (0.50, 0.48, 0.45), generator)
+    output = run_analysis(tmp_path)
+    assert '1. Test is informative' in output and '-> YES' in output
+    assert '2. Chunking loses ground under noise' in output
+    line2 = [l for l in output.splitlines() if l.startswith('2.')][0]
+    assert line2.endswith('YES')
+    assert 'critic learned worse from the noisy data' in output
+
+
+def test_a1_analysis_reports_no_drop(tmp_path):
+    generator = np.random.default_rng(8)
+    write_synthetic_runs(tmp_path, '0.00', (0.80, 0.75, 0.50), generator)
+    write_synthetic_runs(tmp_path, '0.20', (0.80, 0.75, 0.50), generator)
+    output = run_analysis(tmp_path)
+    line2 = [l for l in output.splitlines() if l.startswith('2.')][0]
+    assert line2.endswith('NO')
+    assert 'Where the loss comes from' not in output
+
+
+def test_a1_analysis_blind_execution_branch(tmp_path):
+    """ The chunking advantage drops but the every-step advantage holds:
+        the loss is attributed to running chunks blind. """
+    generator = np.random.default_rng(9)
+    write_synthetic_runs(tmp_path, '0.00', (0.80, 0.60, 0.50), generator)
+    write_synthetic_runs(tmp_path, '0.20', (0.50, 0.55, 0.45), generator)
+    output = run_analysis(tmp_path)
+    line2 = [l for l in output.splitlines() if l.startswith('2.')][0]
+    assert line2.endswith('YES')
+    assert 'running chunks blind at test time' in output
