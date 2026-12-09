@@ -200,3 +200,100 @@ def test_n4_fast_engine_pools_apply_noise():
     without_noise = first_observations(0.0)
     with_noise = first_observations(0.5)
     assert not np.allclose(without_noise, with_noise)
+
+
+# -------------------------------------------------------------- D1 and S1
+
+import json
+import pathlib
+import subprocess
+import sys
+
+import pytest
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+
+
+@pytest.fixture(scope='session')
+def micro_dataset(tmp_path_factory):
+    """ A micro recollection at noise 0 through collect_noisy_data.py
+        itself: 10 train episodes + 1 validation episode of 61 steps. """
+    folder = tmp_path_factory.mktemp('micro_sigma0')
+    subprocess.run(
+        [sys.executable, str(REPO / 'collect_noisy_data.py'),
+         '--env_name=cube-double-v0',
+         f'--save_path={folder}/cube-double-play-v0.npz',
+         '--num_episodes=10', '--max_episode_steps=61',
+         '--dataset_type=play', '--execution_sigma=0.0'],
+        check=True, cwd=REPO, capture_output=True)
+    return folder
+
+
+def test_d1_recollected_dataset_structure(micro_dataset):
+    """ D1. The official cube-double file is unreachable from this machine
+        (the network does not allow rail.eecs.berkeley.edu), so the cached
+        official cube-triple file provides the field and dtype reference --
+        the generation script treats every cube task identically -- and the
+        size rules come from the generation command itself. """
+    import ogbench
+    ours = np.load(micro_dataset / 'cube-double-play-v0.npz')
+    official_path = os.path.expanduser(
+        '~/.ogbench/data/cube-triple-play-v0.npz')
+    if os.path.exists(official_path):
+        official = np.load(official_path)
+        assert sorted(ours.keys()) == sorted(official.keys())
+        for key in ours:
+            assert ours[key].dtype == official[key].dtype, key
+
+    episodes, steps = 10, 61
+    assert ours['observations'].shape[0] == episodes * steps
+    assert ours['actions'].shape == (episodes * steps, 5)
+    terminals = ours['terminals']
+    assert terminals.sum() == episodes
+    assert (np.flatnonzero(terminals) == np.arange(1, episodes + 1) * steps - 1).all()
+
+    environment = ogbench.make_env_and_datasets(
+        'cube-double-play-singletask-v0', env_only=True)
+    assert ours['observations'].shape[1] == environment.observation_space.shape[0]
+    assert ours['qpos'].shape == (episodes * steps, environment.unwrapped._model.nq)
+    assert ours['qvel'].shape == (episodes * steps, environment.unwrapped._model.nv)
+
+    # The relabelled rewards follow OGBench's own rule: (cubes within 4 cm
+    # of their targets) - num_cubes from the pre-action state, and the mask
+    # marks full success as absorbing.
+    train, _ = ogbench.make_env_and_datasets(
+        'cube-double-play-singletask-v0',
+        dataset_path=str(micro_dataset / 'cube-double-play-v0.npz'),
+        add_info=True, dataset_only=True, cur_env=environment)
+    inner = environment.unwrapped
+    environment.reset()
+    targets = inner._data.mocap_pos.copy()
+    num_cubes = inner._num_cubes
+    cubes = np.stack([train['qpos'][:, 14 + 7 * c: 14 + 7 * c + 3]
+                      for c in range(num_cubes)], axis=1)
+    placed = np.linalg.norm(targets - cubes, axis=-1) <= 0.04
+    assert np.array_equal(train['rewards'],
+                          (placed.sum(axis=-1) - num_cubes).astype(np.float32))
+    assert np.array_equal(train['masks'],
+                          (1.0 - placed.all(axis=-1)).astype(np.float32))
+    environment.close()
+
+
+def test_s1_exact_replay_at_noise_zero(micro_dataset):
+    """ S1 through measure_luck.py itself: at noise 0 every replayed window
+        reproduces the recorded rewards exactly; end positions sit within
+        the small floor that one-substep-stale controller kinematics leave
+        (found and documented in the report -- the intermediate substep
+        state is not recorded, so it cannot be restored). """
+    subprocess.run(
+        [sys.executable, str(REPO / 'measure_luck.py'),
+         f'--dataset_folder={micro_dataset}',
+         '--env_name=cube-double-play-singletask-v0',
+         '--execution_sigma=0.0', '--num_windows=40', '--num_replays=2'],
+        check=True, cwd=REPO, capture_output=True)
+    with open(micro_dataset / 'luck.json') as handle:
+        result = json.load(handle)
+    s1 = result['s1_exact_replay']
+    assert s1['reward_luck_max_abs'] == 0.0
+    assert s1['end_state_floor_cubes_max_m'] < 0.002
+    assert s1['end_state_floor_effector_max_m'] < 0.002
