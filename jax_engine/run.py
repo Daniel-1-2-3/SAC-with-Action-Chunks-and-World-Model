@@ -1,0 +1,525 @@
+""" The JAX engine's training loop: offline then online, seeds batched in
+    one process, mirroring sac_chunked/experiment.py run() (:187-443) --
+    same update cadence, same episode bookkeeping, same eval protocol
+    (chunked, bonus always off, success = any step's info['success']),
+    same EvalCSV fields.
+
+    Deliberate differences from the reference, all stated here and in
+    JAX_PORT_REPORT.md:
+      - MuJoCo runs in one subprocess per seed, stepped in parallel;
+        evaluation uses SEPARATE env processes (the brief's instruction),
+        so an eval does NOT abort the training episode as the reference's
+        shared env does.
+      - Candidate/flow noises and dropout come from jax keys split per
+        seed and per use (B1/B2 check seed independence).
+      - The selector is evaluated for every seed whenever ANY seed is at a
+        chunk boundary (vmap needs one shape); a seed consumes the fresh
+        chunk only at its own boundary, drawing its candidate noise from a
+        per-seed, per-decision key, so the extra evaluations change no
+        seed's stream.
+
+    Per-seed logs under <out_dir>/seed<k>/: eval_log.csv (the reference's
+    fields) and episodes.csv (end_step, return, success_ever, beta_active,
+    mean_bonus, frac_bonus_changed_pick) -- the kill test's local record.
+"""
+
+import csv
+import multiprocessing as mp
+import os
+import pathlib
+import time
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from jax_engine import engine as je
+from jax_engine import replay as jr
+from jax_engine import select as js
+
+OFFICIAL_HASHES = {
+    'cube-triple-play-v0.npz':
+        '4e09a9f5ba7eaba59350dbef7e85887b9a2746490c69eaa83af34a3f9029202b',
+    'cube-triple-play-v0-val.npz':
+        'bd6cb3817fc464d7afc50bd90d766f353bc5b8d097579c70afe680a9aa0404a6',
+}
+
+EVAL_CSV_FIELDS = [
+    'arm', 'env', 'seed', 'chunk_len', 'env_step', 'gradient_updates',
+    'mean_return', 'success_rate', 'coherence', 'mean_episode_len',
+    'wall_time_s',
+]
+EPISODE_CSV_FIELDS = [
+    'arm', 'seed', 'end_step', 'return', 'success_ever', 'beta_active',
+    'mean_bonus', 'frac_bonus_changed_pick',
+]
+
+
+# ----------------------------------------------------------- env subprocess
+
+def _env_worker(conn, general_dict, noise_dict, seed, with_dataset):
+    """ Runs in a subprocess: builds the reference env (incl. the noise
+        wrapper pass-through) and serves reset/step. Only the dataset
+        worker loads the offline npz; the rest build env_only. """
+    os.environ.setdefault('MUJOCO_GL', 'egl')
+    import types
+
+    from sac_chunked import experiment
+    general_dict = dict(general_dict)
+    general_dict['seed_from_offline'] = bool(with_dataset)
+    general = types.SimpleNamespace(**general_dict)
+    noise = types.SimpleNamespace(**noise_dict)
+    env, dataset = experiment.build_env(general, noise, seed)
+    env.action_space.seed(seed)
+    if with_dataset:
+        conn.send({k: np.asarray(v) for k, v in dataset.items()}
+                  if dataset is not None else None)
+    else:
+        conn.send((env.observation_space.shape[0],
+                   env.action_space.shape[0]))
+    while True:
+        cmd, arg = conn.recv()
+        if cmd == 'reset':
+            obs, info = env.reset(seed=arg) if arg is not None \
+                else env.reset()
+            conn.send(np.asarray(obs, np.float32))
+        elif cmd == 'step':
+            next_obs, reward, terminated, truncated, info = env.step(arg)
+            conn.send((np.asarray(next_obs, np.float32), float(reward),
+                       bool(terminated), bool(truncated),
+                       bool(info.get('success', False))))
+        elif cmd == 'close':
+            env.close()
+            conn.close()
+            return
+
+
+class ParallelEnvs:
+    """ One subprocess env per seed, stepped in parallel. """
+
+    def __init__(self, general, noise, seeds, with_dataset_from_first=False):
+        ctx = mp.get_context('spawn')
+        gd = dict(vars(general)) if not isinstance(general, dict) \
+            else dict(general)
+        nd = dict(vars(noise)) if not isinstance(noise, dict) \
+            else dict(noise)
+        self.conns, self.procs = [], []
+        self.dataset = None
+        for i, s in enumerate(seeds):
+            parent, child = ctx.Pipe()
+            want_ds = with_dataset_from_first and i == 0
+            p = ctx.Process(target=_env_worker,
+                            args=(child, gd, nd, int(s), want_ds),
+                            daemon=True)
+            p.start()
+            self.conns.append(parent)
+            self.procs.append(p)
+        first = self.conns[0].recv()
+        if with_dataset_from_first:
+            self.dataset = first
+            self.obs_dim = None
+        else:
+            self.obs_dim, self.action_dim = first
+        for c in self.conns[1:]:
+            c.recv()
+
+    def reset(self, seeds=None):
+        for i, c in enumerate(self.conns):
+            c.send(('reset', None if seeds is None else int(seeds[i])))
+        return np.stack([c.recv() for c in self.conns])
+
+    def reset_some(self, idxs, seeds=None):
+        for j, i in enumerate(idxs):
+            self.conns[i].send(
+                ('reset', None if seeds is None else int(seeds[j])))
+        return {i: self.conns[i].recv() for i in idxs}
+
+    def step(self, actions, alive=None):
+        """ actions (S, A); alive: bool per seed (finished eval envs are
+            skipped). Returns lists aligned with seeds (None where dead). """
+        live = [i for i in range(len(self.conns))
+                if alive is None or alive[i]]
+        for i in live:
+            self.conns[i].send(('step', np.asarray(actions[i],
+                                                   np.float32)))
+        out = [None] * len(self.conns)
+        for i in live:
+            out[i] = self.conns[i].recv()
+        return out
+
+    def close(self):
+        for c in self.conns:
+            try:
+                c.send(('close', None))
+            except OSError:
+                pass
+        for p in self.procs:
+            p.join(timeout=10)
+
+
+# ------------------------------------------------------------------ logging
+
+class SeedCSV:
+    def __init__(self, path, fields, fixed):
+        self.path = pathlib.Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.fields = fields
+        self.fixed = fixed
+        if not self.path.exists():
+            with open(self.path, 'w', newline='') as f:
+                csv.DictWriter(f, fieldnames=fields).writeheader()
+
+    def append(self, **kw):
+        row = dict(self.fixed)
+        row.update(kw)
+        with open(self.path, 'a', newline='') as f:
+            csv.DictWriter(f, fieldnames=self.fields).writerow(row)
+
+
+# ----------------------------------------------------------------- the run
+
+def cfgs_from_config(config, action_dim):
+    c, t = config.chunk, config.tdmpc
+    qc_cfg = {'alpha': float(c.alpha), 'flow_steps': int(c.flow_steps),
+              'q_agg': str(c.q_agg), 'chunk_len': int(c.chunk_len),
+              'action_dim': int(action_dim), 'lr': float(c.lr),
+              'critic_target_tau': float(c.critic_target_tau),
+              'hidden_dim': int(c.hidden_dim),
+              'num_layers': int(c.num_layers), 'ensemble': int(c.ensemble),
+              'gamma': float(c.gamma)}
+    wm_cfg = {'gamma': float(c.gamma), 'chunk_len': int(c.chunk_len),
+              'q_mode': str(t.q_mode), 'rho': float(t.rho),
+              'tau': float(t.tau), 'lr': float(t.lr),
+              'enc_lr_scale': float(t.enc_lr_scale),
+              'grad_clip_norm': float(t.grad_clip_norm),
+              'consistency_coef': float(t.consistency_coef),
+              'reward_coef': float(t.reward_coef),
+              'value_coef': float(t.value_coef),
+              'entropy_coef': float(t.entropy_coef),
+              'vmin': float(t.vmin), 'vmax': float(t.vmax),
+              'num_bins': int(t.num_bins), 'mlp_dim': int(t.mlp_dim),
+              'num_q': int(t.num_q), 'dropout': float(t.dropout)}
+    return qc_cfg, wm_cfg
+
+
+def hash_gate(general):
+    """ Print path + sha256 of the dataset files in use; refuse a mismatch
+        against the official hashes. JAX_ENGINE_ALLOW_UNOFFICIAL_DATA=1
+        downgrades the refusal to a loud warning (local smoke only). """
+    name = general.env_name.split('-singletask')[0] + '-v0' \
+        if '-singletask' in general.env_name else general.env_name
+    base = pathlib.Path(general.dataset_path) if general.dataset_path \
+        else pathlib.Path('~/.ogbench/data').expanduser()
+    checked = 0
+    for fname, expected in OFFICIAL_HASHES.items():
+        if not fname.startswith(name):
+            continue
+        path = base / fname
+        if not path.exists():
+            continue
+        import hashlib
+        with open(path, 'rb') as f:
+            h = hashlib.sha256(f.read()).hexdigest()
+        print(f'dataset {path} sha256 {h}')
+        if h != expected:
+            msg = (f'dataset hash mismatch for {fname}: expected '
+                   f'{expected}')
+            if os.environ.get('JAX_ENGINE_ALLOW_UNOFFICIAL_DATA'):
+                print(f'WARNING: {msg} -- continuing because '
+                      f'JAX_ENGINE_ALLOW_UNOFFICIAL_DATA is set. '
+                      f'NOT A RESULT RUN.')
+            else:
+                raise SystemExit(msg)
+        checked += 1
+    if checked == 0:
+        print(f'hash gate: no official hash covers env {general.env_name} '
+              f'under {base} -- NOT A RESULT RUN.')
+
+
+def run(config, arm_name, seeds, out_dir, load_ckpt=None):
+    """ arm_name: 'control' (beta 0) or 'explore_v1' (the recovered Sep 15
+        bonus). seeds: the list of seed numbers batched in this process.
+        load_ckpt: an OFFLINE checkpoint to branch from -- restores every
+        seed's parameters, optimizer states, scale, novelty EMA, replay
+        generators and bandit state, skips the offline phase, and runs the
+        online phase (the kill test's branch mode). """
+    assert arm_name in ('control', 'explore_v1'), arm_name
+    general = config.general
+    out_dir = pathlib.Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    S = len(seeds)
+    chunk_len = int(config.chunk.chunk_len)
+    beta = 0.0 if arm_name == 'control' else float(config.wm_explore.beta)
+    num_dyn = int(config.wm_explore.num_dyn)
+    print('jax devices:', jax.devices())
+    on_gpu = any(d.platform == 'gpu' for d in jax.devices())
+    if not on_gpu and not os.environ.get('JAX_ENGINE_ALLOW_CPU'):
+        raise SystemExit('no GPU visible to JAX; set JAX_ENGINE_ALLOW_CPU=1 '
+                         'only for local script tests')
+    hash_gate(general)
+
+    envs = ParallelEnvs(general, config.noise, seeds,
+                        with_dataset_from_first=True)
+    probe = ParallelEnvs(general, config.noise, seeds[:1])
+    obs_dim, action_dim = probe.obs_dim, probe.action_dim
+    probe.close()
+    dataset = envs.dataset
+    assert dataset is not None, 'no offline dataset'
+
+    qc_cfg, wm_cfg = cfgs_from_config(config, action_dim)
+    offline = jr.prepare_offline(dataset)
+    online_cap = int(general.num_online_steps) + int(general.num_seed_steps) \
+        + 8
+    replay = jr.SeedBatchedReplay(
+        offline, S, chunk_len, capacity_cfg=int(config.chunk.replay_capacity),
+        online_capacity=online_cap,
+        chunk_online_frac=float(config.chunk.online_frac))
+    print(f'Seeded replay with {replay.offline_size} offline transitions | '
+          f'capacity {replay.capacity} | seeds {list(seeds)}')
+
+    stacked = je.init_stacked(seeds, obs_dim, action_dim, qc_cfg, wm_cfg,
+                              num_dyn)
+    qc_step, wm_step = je.make_update_fns(qc_cfg, wm_cfg,
+                                          track_novelty=(beta > 0.0))
+    sel_cfg = {'n_candidates': int(config.chunk.select_n), 'beta': beta,
+               'nu_cap': float(config.wm_explore.nu_cap)}
+    select_fn = je.make_select_fn(qc_cfg, sel_cfg)
+    e = config.wm_explore
+    bandits = [js.EpisodeBandit(int(e.bandit_window), float(e.bandit_c))
+               for _ in seeds]
+    gens = [np.random.default_rng(int(s)) for s in seeds]
+
+    eval_csvs = [SeedCSV(out_dir / f'seed{s}' / 'eval_log.csv',
+                         EVAL_CSV_FIELDS,
+                         {'arm': arm_name, 'env': general.env_name,
+                          'seed': int(s), 'chunk_len': chunk_len})
+                 for s in seeds]
+    ep_csvs = [SeedCSV(out_dir / f'seed{s}' / 'episodes.csv',
+                       EPISODE_CSV_FIELDS,
+                       {'arm': arm_name, 'seed': int(s)}) for s in seeds]
+    eef_slice = tuple(config.chunk.eef_slice)
+    start_time = time.time()
+    n_updates = 0
+
+    def train_updates(step_index, phase_key):
+        """ One loop step's gradient work: wm every train_every, one QC. """
+        nonlocal stacked, n_updates
+        t = config.tdmpc
+        if step_index % int(t.train_every) == 0:
+            wstarts = replay.starts(int(t.batch_size), int(t.horizon), gens,
+                                    online_frac=float(t.online_frac))
+            wb = replay.gather_windows(wstarts)
+            keys = jnp.stack([jax.random.fold_in(jax.random.fold_in(
+                jax.random.PRNGKey(2), int(s)), phase_key + step_index)
+                for s in seeds])
+            stacked, _ = wm_step(stacked, wb, keys)
+        cstarts = replay.starts(int(config.chunk.batch_size), chunk_len,
+                                gens)
+        cb = replay.gather_chunks(cstarts, qc_cfg['gamma'])
+        keys = jnp.stack([jax.random.fold_in(jax.random.fold_in(
+            jax.random.PRNGKey(1), int(s)), phase_key + step_index)
+            for s in seeds])
+        stacked, _ = qc_step(stacked, cb, keys)
+        n_updates += 1
+
+    def decide(states, decision_index, collecting):
+        """ Vmapped selection for all seeds. Returns (chunks (S, L, A),
+            pick_changed (S,), mean_bonus (S,)). """
+        keys = jnp.stack([jax.random.fold_in(jax.random.fold_in(
+            jax.random.PRNGKey(3), int(s)), decision_index)
+            for s in seeds])
+        emas = stacked['ema']
+        gs = jnp.asarray([b.gate for b in bandits], jnp.float32)
+        idx, crit_idx, take, bonus_mean = select_fn(
+            stacked['qc'], stacked['wm'], jnp.asarray(states), keys, emas,
+            gs, collecting)
+        chunks = np.asarray(take).reshape(S, chunk_len, action_dim)
+        return chunks, np.asarray(idx != crit_idx), np.asarray(bonus_mean)
+
+    def run_eval(step):
+        eval_envs = ParallelEnvs(general, config.noise, seeds)
+        n_ep = int(general.eval_episodes)
+        rets = np.zeros((S, n_ep))
+        succ = np.zeros((S, n_ep))
+        lens = np.zeros((S, n_ep))
+        cohs = np.zeros((S, n_ep))
+        for ep in range(n_ep):
+            obs = eval_envs.reset()
+            alive = np.ones(S, bool)
+            ep_ret = np.zeros(S)
+            ep_suc = np.zeros(S, bool)
+            ep_len = np.zeros(S, int)
+            eef = [[] for _ in range(S)]
+            chunks = None
+            pos = chunk_len
+            dcount = 0
+            while alive.any():
+                for i in range(S):
+                    if alive[i]:
+                        eef[i].append(obs[i][eef_slice[0]:eef_slice[1]])
+                if pos >= chunk_len:
+                    chunks, _, _ = decide(
+                        obs, 7_000_000 + step * 10_000 + ep * 400 + dcount,
+                        collecting=False)
+                    pos = 0
+                    dcount += 1
+                acts = chunks[:, pos]
+                pos += 1
+                outs = eval_envs.step(acts, alive=alive)
+                for i in range(S):
+                    if not alive[i]:
+                        continue
+                    nobs, r, term, trunc, suc = outs[i]
+                    obs[i] = nobs
+                    ep_ret[i] += r
+                    ep_suc[i] |= suc
+                    ep_len[i] += 1
+                    if term or trunc:
+                        alive[i] = False
+            from sac_chunked.chunk_utils import temporal_coherence
+            for i in range(S):
+                rets[i, ep] = ep_ret[i]
+                succ[i, ep] = float(ep_suc[i])
+                lens[i, ep] = ep_len[i]
+                cohs[i, ep] = temporal_coherence(np.stack(eef[i]), stride=5)
+        eval_envs.close()
+        for i in range(S):
+            eval_csvs[i].append(
+                env_step=step, gradient_updates=n_updates,
+                wall_time_s=round(time.time() - start_time, 1),
+                mean_return=round(float(rets[i].mean()), 4),
+                success_rate=round(float(succ[i].mean()), 4),
+                coherence=round(float(cohs[i].mean()), 6),
+                mean_episode_len=round(float(lens[i].mean()), 1))
+        print(f'step {step:7d} | per-seed success '
+              f'{[round(float(s_.mean()), 2) for s_ in succ]} | '
+              f'{time.time() - start_time:.0f}s', flush=True)
+
+    def save(tag):
+        extra = {'arm': arm_name, 'seeds': list(map(int, seeds)),
+                 'n_updates': n_updates,
+                 'gen_states': [g.bit_generator.state for g in gens],
+                 'bandits': [{'pulls': b.pulls, 'arm': b.arm}
+                             for b in bandits],
+                 'replay_n_added': replay.n_added}
+        path = out_dir / f'engine_{tag}.ckpt'
+        je.save_checkpoint(path, stacked, extra)
+        print(f'checkpoint saved: {path}', flush=True)
+        return path
+
+    if load_ckpt is not None:
+        loaded, extra = je.load_checkpoint(load_ckpt)
+        assert extra['seeds'] == list(map(int, seeds)), \
+            (extra['seeds'], seeds)
+        assert extra['replay_n_added'] == 0, \
+            'branching expects an OFFLINE checkpoint (no online data)'
+        stacked = loaded
+        n_updates = extra['n_updates']
+        for g, st in zip(gens, extra['gen_states']):
+            g.bit_generator.state = st
+        for b, bs in zip(bandits, extra['bandits']):
+            b.pulls = list(bs['pulls'])
+            b.arm = int(bs['arm'])
+        print(f'branched from {load_ckpt} at {n_updates} update steps')
+
+    # ------------------------------------------------------------ offline
+    offline_steps = int(general.num_offline_steps)
+    if load_ckpt is not None:
+        offline_steps = int(general.num_offline_steps)  # counted, not run
+    for i in range(1, offline_steps + 1 if load_ckpt is None else 0):
+        train_updates(i, phase_key=0)
+        if i % int(general.eval_every) == 0:
+            run_eval(i)
+        if general.offline_save_every \
+                and i % int(general.offline_save_every) == 0:
+            save('latest')
+    if offline_steps > 0 and load_ckpt is None:
+        save('offline')
+        print(f'Offline phase done: {n_updates} update steps')
+
+    # ------------------------------------------------------------- online
+    run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
+               qc_step, wm_step, select_fn, bandits, gens, eval_csvs,
+               ep_csvs, decide, run_eval, save, train_updates,
+               offline_steps, chunk_len, action_dim)
+    envs.close()
+
+
+def run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
+               qc_step, wm_step, select_fn, bandits, gens, eval_csvs,
+               ep_csvs, decide, run_eval, save, train_updates,
+               offline_steps, chunk_len, action_dim):
+    general = config.general
+    S = len(seeds)
+    obs = envs.reset(seeds=seeds)
+    pos = np.full(S, chunk_len)
+    chunks = np.zeros((S, chunk_len, action_dim), np.float32)
+    ep_ret = np.zeros(S)
+    ep_suc = np.zeros(S, bool)
+    ep_bonus_changed = np.zeros(S)
+    ep_bonus_sum = np.zeros(S)
+    ep_decisions = np.zeros(S)
+    for b in bandits:
+        b.begin_episode()
+
+    global_step = 0
+    decision_counter = 0
+    while global_step < int(general.num_online_steps):
+        if (pos >= chunk_len).any():
+            fresh, changed, bonus_mean = decide(obs, decision_counter,
+                                                collecting=True)
+            decision_counter += 1
+            for i in range(S):
+                if pos[i] >= chunk_len:
+                    chunks[i] = fresh[i]
+                    pos[i] = 0
+                    ep_bonus_changed[i] += float(changed[i])
+                    ep_bonus_sum[i] += float(bonus_mean[i])
+                    ep_decisions[i] += 1
+        acts = np.stack([chunks[i, pos[i]] for i in range(S)])
+        pos += 1
+        outs = envs.step(acts)
+        rewards = np.asarray([o[1] for o in outs], np.float32)
+        terms = np.asarray([o[2] for o in outs])
+        truncs = np.asarray([o[3] for o in outs])
+        next_obs = np.stack([o[0] for o in outs])
+        replay.add_batch(obs, acts, rewards, next_obs, terms, truncs)
+        ep_ret += rewards
+        ep_suc |= np.asarray([o[4] for o in outs])
+        done = terms | truncs
+        if done.any():
+            idxs = [i for i in range(S) if done[i]]
+            for i in idxs:
+                bandits[i].report_episode_return(float(ep_ret[i]))
+                ep_csvs[i].append(
+                    end_step=global_step + 1,
+                    **{'return': round(float(ep_ret[i]), 4)},
+                    success_ever=int(ep_suc[i]),
+                    beta_active=round(bandits[i].gate, 1),
+                    mean_bonus=round(
+                        float(ep_bonus_sum[i] / max(ep_decisions[i], 1)),
+                        6),
+                    frac_bonus_changed_pick=round(
+                        float(ep_bonus_changed[i]
+                              / max(ep_decisions[i], 1)), 4))
+                ep_ret[i] = 0.0
+                ep_suc[i] = False
+                ep_bonus_changed[i] = 0.0
+                ep_bonus_sum[i] = 0.0
+                ep_decisions[i] = 0
+                bandits[i].begin_episode()
+                pos[i] = chunk_len
+            resets = envs.reset_some(idxs)
+            for i, o in resets.items():
+                next_obs[i] = o
+        obs = next_obs
+
+        global_step += 1
+        if global_step >= int(general.start_training):
+            train_updates(global_step, phase_key=50_000_000)
+        if global_step % int(general.eval_every) == 0:
+            run_eval(offline_steps + global_step)
+        if global_step % int(general.save_every) == 0:
+            save('latest')
+    save('final')
+    print('Finish training', flush=True)
