@@ -395,6 +395,13 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None):
               f'{[round(float(s_.mean()), 2) for s_ in succ]} | '
               f'{time.time() - start_time:.0f}s', flush=True)
 
+    use_wandb = general.wandb_mode != 'disabled'
+    if use_wandb:
+        import wandb
+        wandb.init(project=general.wandb_project, mode=general.wandb_mode,
+                   name=(general.run_name or None) and
+                   f'{general.run_name}_{arm_name}')
+
     def save(tag):
         extra = {'arm': arm_name, 'seeds': list(map(int, seeds)),
                  'n_updates': n_updates,
@@ -405,6 +412,25 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None):
         path = out_dir / f'engine_{tag}.ckpt'
         je.save_checkpoint(path, stacked, extra)
         print(f'checkpoint saved: {path}', flush=True)
+        if getattr(general, 'upload_checkpoints', False) and use_wandb:
+            import hashlib
+
+            import wandb
+            name = (general.run_name or out_dir.name) + '-checkpoints'
+            artifact = wandb.Artifact(name, type='checkpoint')
+            artifact.add_file(str(path))
+            logged = wandb.log_artifact(artifact)
+            logged.wait()   # upload completes or raises
+            with open(path, 'rb') as f:
+                local_md5 = hashlib.md5(f.read()).hexdigest()
+            entry = logged.manifest.entries.get(path.name)
+            remote_ok = entry is not None and entry.digest is not None
+            print(f'wandb artifact upload verified: {name}:'
+                  f'{logged.version} entry_present={remote_ok} '
+                  f'local_md5={local_md5}', flush=True)
+            if not remote_ok:
+                raise SystemExit('wandb artifact upload verification '
+                                 'failed')
         return path
 
     if load_ckpt is not None:

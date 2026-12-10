@@ -279,6 +279,43 @@ about it.
   noise (~3e-9 absolute, E2-verified) moves it by ~1e-3 relative. E4
   stays float32 exactly as specified per the same ruling.
 
+- E4 PASSED in float32 as specified: 300 interleaved updates on fixed
+  batches and scripted noise; worst per-update metric in updates 1-100:
+  qc_critic_q at rel 1.52e-5 (bound 1e-3); no jump after 100 (blocks
+  101-200 and 201-300 stay at or below the first block). Full curve in
+  e4_curve.csv.
+- E5 PASSED: 200/200 chosen indices on BOTH the control/eval path and the
+  explore path (beta 1, g 1, nu active on 91% of candidates); bonus
+  values agree to rel 1.2e-3 of each decision's max |bonus| (reported;
+  the chosen indices are the pass condition).
+- E6 PASSED: 1000/1000 identical bandit arm choices over four return
+  regimes (337 arm switches exercised).
+- E7 PASSED: bitwise-identical replay batches for identical index draws
+  in BOTH capacity regimes (wrap and roomy), identical host start draws
+  from identical generators, seed isolation bitwise.
+- E8 PASSED: beta-0 explore arm = control, 300/300 decisions (index ==
+  critic argmax, chunks bitwise).
+- E9 PASSED: save at update 50, load, continue to 100: bitwise identical
+  to the uninterrupted run (params, optimizer states, scale, novelty
+  EMA; replay generator states restored).
+- E10 PASSED: the PyTorch suite in the training env:
+  `63 passed, 31 warnings in 106.21s`.
+- B1 env half PASSED: 50 online env steps, seed 3 alone vs inside 6
+  seeds -- selected chunks, executed actions and stored transitions
+  bitwise identical.
+- B1 update half AS SPECIFIED: FAILS the 1e-6 bound -- max param rel
+  diff 2.3e-4 after 300 updates (2.5e-5 after ONE update). Isolated: the
+  inputs are bitwise identical, the forward losses are bitwise identical
+  across vmap widths, B2 is bitwise, E9 is bitwise; the divergence is
+  XLA compiling different backward/optimizer kernels for a batch-1 vs a
+  batch-6 vmap, whose float32 noise Adam's early steps amplify on
+  near-zero-gradient elements -- the E3 mechanism, intra-JAX. Only the
+  one-step actor and encoder tensors move (gradient tensors differ at
+  ~6e-7 relative). Awaiting Daniel's ruling, like E3.
+- B2 PASSED: perturbing seed 0's batch leaves seed 1 bitwise unchanged.
+- B3: jit cache sizes pasted with the check output; no growth across
+  repeated steps.
+
 ### E3 float32: the framework difference, named
 
 Gradients at the failing update match to rel 1.7e-6 (E2 on the same
