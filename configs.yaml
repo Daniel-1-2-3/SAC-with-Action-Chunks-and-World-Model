@@ -87,6 +87,35 @@ defaults:
     out_path: ''
     record_gaps: False
 
+  # The recovered Sep 15 explore arm (train_wm_explore.py, commit 8722bfc;
+  # see EXPLORE_REPORT.md). Values are that commit's defaults, which the
+  # run command used unchanged.
+  wm_explore:
+    beta: 1.0
+    # spread  v4: bonus = beta * gate * sigma_Q * nu   (gate = bandit arm)
+    # unc     v3: bonus = beta * s_i * nu (per-candidate critic doubt)
+    bonus_scale: spread
+    # model   nu from dynamics-ensemble disagreement (the measured signal)
+    # none    nu = 1: critic-doubt-only attribution arm
+    novelty: model
+    novelty_at: path
+    nu_cap: 1.0
+    rollout_chunks: 1
+    # dynamics heads for the ensemble (constructor override; the shared
+    # tdmpc.num_dyn stays 1 for every other arm). >= 2 required for
+    # novelty=model.
+    num_dyn: 4
+    # bandit  per-episode beta in {0, beta}, sliding-window UCB on real
+    #         returns
+    # gate    learning-progress gate (kept for reproducibility)
+    controller: bandit
+    bandit_window: 40
+    bandit_c: 1.0
+    progress_gate: True
+    progress_window: 20
+    progress_tau: 0.2
+    use_rel_unc: False
+
   # ---------------------------------------------------------------------
   # QC-FQL, ported from github.com/ColinQiyangLi/qc (agents/acfql.py,
   # actor_type=distill-ddpg). Shared by EVERY arm.
@@ -207,6 +236,20 @@ defaults:
     # that fall is what turns "visited" into "not novel". 0.0 = same
     # uniform sampling as the policy (the earlier behaviour).
     online_frac: 0.5
+    # The novelty reference (the explore arm's d_ref), updated inside
+    # every model update:
+    #   step     one-step ensemble disagreement at the first real transition
+    #            of each training window (earlier behaviour). A candidate is
+    #            measured along an imagined path, whose disagreement
+    #            compounds with depth, so the ratio was >1 almost everywhere
+    #            and nu saturated.
+    #   rollout  the same path measure a candidate gets (novelty_at,
+    #            rollout_chunks), over the window's real actions. Like for
+    #            like: a candidate the data would have taken scores ~1.
+    ref_mode: rollout
+    # novelty=reward only: shrink the |d reward / d z| weights toward
+    # uniform, w <- (1 - s) * w + s. 0 = raw weights, 1 = plain mean.
+    reward_weight_shrink: 0.5
     # --- symlog two-hot for BOTH reward and value, matching the Dreamer
     # config this replaced. Both come out in raw units, comparable to the
     # QC critic's own Q (tdmpc/diagnostics.py).
