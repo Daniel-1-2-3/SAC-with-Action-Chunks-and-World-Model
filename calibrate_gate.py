@@ -4,7 +4,9 @@
 
       margins = [0, p50, p75, p90, p97] of the pooled gaps
       d_med   = median of the pooled chosen-candidate distances
-      weights = [p50, p75, p90] of the pooled gaps, divided by d_med
+      weights = [p50, p75, p90] of the pooled ABSOLUTE gaps, divided by
+                d_med, so all three are positive (Daniel's ruling); the
+                script stops if any weight is not above 0
 
     Also prints, as a sanity check, the switch rate each margin would have
     produced on the calibration gaps (a percentile margin of p75 should
@@ -83,8 +85,15 @@ def main(_):
     if d_med <= 0 or not math.isfinite(d_med):
         print(f'median distance is {d_med}; stopping.')
         sys.exit(1)
-    weights = [percentiles['p50'] / d_med, percentiles['p75'] / d_med,
-               percentiles['p90'] / d_med]
+    absolute_percentiles = {f'p{p}': float(np.percentile(np.abs(gaps), p))
+                            for p in (50, 75, 90)}
+    weights = [absolute_percentiles['p50'] / d_med,
+               absolute_percentiles['p75'] / d_med,
+               absolute_percentiles['p90'] / d_med]
+    if any(weight <= 0 for weight in weights):
+        print(f'a weight is not above 0: {weights}; stopping.')
+        sys.exit(1)
+    fraction_negative_gaps = float((gaps < 0).mean())
     switch_rates = [float((gaps > margin).mean()) for margin in margins]
 
     calibration = {
@@ -92,6 +101,8 @@ def main(_):
         'weights': weights,
         'd_med': d_med,
         'gap_percentiles': percentiles,
+        'absolute_gap_percentiles': absolute_percentiles,
+        'fraction_negative_gaps': fraction_negative_gaps,
         'pooled_gaps': len(gaps),
         'pooled_distances': len(distances),
         'switch_rate_per_margin': switch_rates,
@@ -103,6 +114,7 @@ def main(_):
     print(f'margins: {margins}')
     print(f'd_med: {d_med}')
     print(f'weights: {weights}')
+    print(f'fraction_negative_gaps: {fraction_negative_gaps:.3f}')
     for margin, rate in zip(margins, switch_rates):
         print(f'  margin {margin:+.6f} -> calibration switch rate '
               f'{rate:.3f}')
