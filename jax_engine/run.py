@@ -205,12 +205,14 @@ def cfgs_from_config(config, action_dim):
 def hash_gate(general):
     """ Print path + sha256 of the dataset files in use; refuse a mismatch
         against the official hashes. JAX_ENGINE_ALLOW_UNOFFICIAL_DATA=1
-        downgrades the refusal to a loud warning (local smoke only). """
+        downgrades the refusal to a loud warning (local smoke only).
+        Returns {filename: sha256} of the files it checked. """
     name = general.env_name.split('-singletask')[0] + '-v0' \
         if '-singletask' in general.env_name else general.env_name
     base = pathlib.Path(general.dataset_path) if general.dataset_path \
         else pathlib.Path('~/.ogbench/data').expanduser()
     checked = 0
+    hashes = {}
     for fname, expected in OFFICIAL_HASHES.items():
         if not fname.startswith(name):
             continue
@@ -230,10 +232,12 @@ def hash_gate(general):
                       f'NOT A RESULT RUN.')
             else:
                 raise SystemExit(msg)
+        hashes[fname] = h
         checked += 1
     if checked == 0:
         print(f'hash gate: no official hash covers env {general.env_name} '
               f'under {base} -- NOT A RESULT RUN.')
+    return hashes
 
 
 def run(config, arm_name, seeds, out_dir, load_ckpt=None):
@@ -256,7 +260,7 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None):
     if not on_gpu and not os.environ.get('JAX_ENGINE_ALLOW_CPU'):
         raise SystemExit('no GPU visible to JAX; set JAX_ENGINE_ALLOW_CPU=1 '
                          'only for local script tests')
-    hash_gate(general)
+    dataset_hashes = hash_gate(general)
 
     envs = ParallelEnvs(general, config.noise, seeds,
                         with_dataset_from_first=True)
@@ -298,6 +302,14 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None):
                        EPISODE_CSV_FIELDS,
                        {'arm': arm_name, 'seed': int(s)}) for s in seeds]
     eef_slice = tuple(config.chunk.eef_slice)
+    import json
+    with open(out_dir / 'run_info.json', 'w') as f:
+        json.dump({'arm': arm_name, 'seeds': list(map(int, seeds)),
+                   'env_name': general.env_name,
+                   'dataset_hashes': dataset_hashes,
+                   'num_online_steps': int(general.num_online_steps),
+                   'num_offline_steps': int(general.num_offline_steps),
+                   'engine': 'jax'}, f, indent=2)
     start_time = time.time()
     n_updates = 0
 
