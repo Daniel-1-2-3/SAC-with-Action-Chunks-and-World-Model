@@ -239,11 +239,28 @@ unless stated); the pod rerun comes at stop point 2.
   converter round-trip bitwise exact.
 - E2 PASSED: worst tensor wm/encoder blocks[0] w at rel 2.64e-6
   (bound 1e-4).
-- E3 float32 AS SPECIFIED: FAILED at qc critic lin[3].w, rel 3.6e-3
-  (bound 1e-5) - see below, awaiting Daniel's ruling.
-- E3 float64 (same code, double precision): PASSED, worst rel 7.4e-9.
+- E3: PASSED per Daniel's ruling (2026-12-10) via the float64 run - same
+  code path, bound untouched: worst rel 7.4e-9. The float32 full
+  comparison fails at rel 3.6e-3 (context, see below). The restricted
+  float32 comparison the ruling asked for as supporting evidence, pasted
+  from the check (it shows the eps-term sensitivity decaying with the
+  threshold rather than vanishing at 1e-6):
 
-### E3 float32: the framework difference, named (awaiting ruling)
+  ```
+  E3 RESTRICTED (supporting evidence per the E3 ruling): only elements with torch |g| above a threshold; target nets excluded - they are polyak mixes of checked tensors:
+    |g| > 1e-06: worst wm/pi_net['blocks'][0]['b'] rel diff 0.0006447 over 106 tensors
+    |g| > 1e-05: worst wm/pi_net['blocks'][0]['b'] rel diff 0.0001928 over 106 tensors
+    |g| > 0.0001: worst wm/pi_net['blocks'][0]['b'] rel diff 1.049e-05 over 106 tensors
+  ```
+
+  Why it decays instead of passing at 1e-6: for |g| well above eps the
+  first Adam step is lr*(1 - eps/|g|)*sign(g), so an elementwise relative
+  gradient perturbation delta shifts the step by about (eps/|g|)*delta -
+  at |g|=1e-6 the eps-term is still 1% of the step and float32 gradient
+  noise (~3e-9 absolute, E2-verified) moves it by ~1e-3 relative. E4
+  stays float32 exactly as specified per the same ruling.
+
+### E3 float32: the framework difference, named
 
 Gradients at the failing update match to rel 1.7e-6 (E2 on the same
 batch/noise). The divergence enters at Adam's FIRST step, which computes
