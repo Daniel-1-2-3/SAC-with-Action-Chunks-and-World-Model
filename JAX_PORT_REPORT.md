@@ -87,7 +87,7 @@ TD-MPC2 side (`tdmpc/agent.py`):
 | `_starts` (offline/online mixing) | replay.py:127-148 | critic/actor use this reference rule; the world model's windows use `tdmpc.online_frac` 0.5 |
 | `sample_chunks` | replay.py:149-173 | chunk flattening order, per-chunk discount/mask |
 | `_windows` / `sample_model_windows` | replay.py:174-201 | |
-| dataset loader + sha256 gate | experiment.py:54-74 (loader today) | to be written for the JAX engine: print path + sha256, refuse a mismatch (official hash from Daniel - still pending) |
+| dataset loader + sha256 gate | experiment.py:54-74 (loader today) | to be written for the JAX engine: print path + sha256, refuse a mismatch. Official hashes from Daniel (downloaded fresh from OGBench on the pod): `cube-triple-play-v0.npz` = `4e09a9f5ba7eaba59350dbef7e85887b9a2746490c69eaa83af34a3f9029202b`, `cube-triple-play-v0-val.npz` = `bd6cb3817fc464d7afc50bd90d766f353bc5b8d097579c70afe680a9aa0404a6` |
 
 ### 6. Training loop, evaluation, checkpointing
 
@@ -116,6 +116,62 @@ stepped in parallel; checks B1-B4 of the brief.
 arm with a `--use_wm` flag. It was never validated against the PyTorch
 code. Pieces may be reused, but every reused piece goes through the same
 E1-E10 checks as new code.
+
+## What one TD-MPC2 update launches (and what the JAX update must fuse)
+
+Daniel's pod steady-state profile (his paste): world-model update median
+86.51 ms, of which the nested sections account for only ~5 ms
+(novelty reference 3.83 ms, replay sampling 1.24 ms). The remaining
+~81 ms is the update itself. Read in code, one
+`TDMPC2Model.update` with this config (q_mode 'step', B=256, horizon H=5,
+num_q=5, explore arm num_dyn=4) runs, in order:
+
+1. `_td_target` (compiled, no_grad; agent.py:272-284): encoder forward on
+   B*H=1280 rows, policy-prior forward on 1280 rows, target-Q forward on 2
+   random heads - 3 network forwards.
+2. `_losses` (compiled; agent.py:452-492): encoder forward on B rows, then
+   a SEQUENTIAL Python loop over the H=5 rollout steps - each step a reward
+   head forward, a q_logits forward (all 5 heads batched), a `next_all`
+   forward (all 4 dynamics heads batched) plus two soft-CE losses and the
+   consistency MSE, with the latent chained step to step. 1 + 15 network
+   forwards, inherently sequential in H.
+3. `update_novelty_reference` (explore arm only, UNCOMPILED, no_grad;
+   agent.py:424-451): `.nonzero()` on the valid mask (device-to-host sync,
+   data-dependent shape), then `path_disagreement`'s Python loop of 5 more
+   sequential `next_all` forwards, ending in `.mean().item()` (second host
+   sync). Pod-measured: 3.83 ms median (Daniel's paste).
+4. `backward()` on the joint loss, `clip_grad_norm_` over all non-prior
+   parameters, main Adam step (two param groups; agent.py:325-328, 110-123).
+5. `_update_pi` (agent.py:567-606): Python loop toggling requires_grad on
+   all 5 Q heads' parameters (eager, per-tensor), `_pi_loss` (compiled):
+   prior forward on B*(H+1)=1536 rows + avg-of-2-heads Q forward,
+   `RunningScale.update` (a quantile), then a SECOND backward, a second
+   clip, and the prior's own Adam step.
+6. `_soft_update_target` (agent.py:622-625): one fused `_foreach_lerp_`.
+
+So one update is ~26 network forwards (each itself a chain of
+Linear/LayerNorm/Mish kernels on small 256-row matrices), two separate
+backward graphs, two gradient clips, two Adam steps, a quantile, and one
+mid-update host sync, spread over five compiled islands
+(`_td_target`, `_losses`, `_pi_loss`, plus eager glue) with eager optimizer
+steps between them. On a fast GPU this is launch-bound, which is consistent
+with ~81 ms that neither warmup nor the nested sections explain.
+
+Design consequence for the port - the JAX update is ONE jitted function
+per training step:
+
+    update(params, opt_states, scale_state, novelty_ema, batch, key)
+      -> (params, opt_states, scale_state, novelty_ema, metrics)
+
+containing the TD target, the H-step rollout as `lax.scan`, all three
+losses, the novelty-reference path (the EMA is a carried device scalar -
+never `.item()`), one `jax.grad` for the joint loss and one for the prior
+loss (with `stop_gradient` standing in for the requires_grad toggles and
+detached rollout latents), both Adam updates, the gradient clips, the
+quantile, and the target lerp. Metrics leave the device only every
+`log_every` steps. The whole step then takes a leading seed axis under
+`vmap`. XLA sees one graph, so there are no compiled-island boundaries,
+no eager optimizer glue, and no per-update sync.
 
 ## Part B: numeric checks (filled in during the port)
 
