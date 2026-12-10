@@ -183,8 +183,11 @@ def wm_update(params, opt, scale, novelty_ema, batch, noise, cfg,
                                   noise['q_masks'], cfg)
         return total, (parts, zs)
 
-    grads, (parts, zs) = jax.grad(loss_fn, has_aux=True)(trainable)
+    (total, (parts, zs)), grads = jax.value_and_grad(
+        loss_fn, has_aux=True)(trainable)
     parts = dict(parts)
+    parts['loss_total'] = total
+    parts['td_target_mean'] = td_targets.mean()
 
     new_ema = novelty_ema
     if track_novelty:
