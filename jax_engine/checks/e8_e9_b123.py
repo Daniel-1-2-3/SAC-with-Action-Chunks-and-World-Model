@@ -91,6 +91,16 @@ def run_updates(stacked, seeds, qc_step, wm_step, rng_seed, n_steps,
     return stacked, gens
 
 
+def to_host(tree):
+    """ Copy a stacked state to host numpy; the caller rebinds its device
+        reference so GC frees the buffers (the check otherwise holds
+        several full 6-seed states alive at once and gets OOM-killed on
+        small machines). Buffers aliased by other live trees -- e.g. the
+        never-updated 'bins' -- must NOT be force-deleted, so no .delete().
+    """
+    return jax.tree.map(np.asarray, tree)
+
+
 def tree_equal(a, b):
     return all(np.array_equal(np.asarray(x), np.asarray(y))
                for x, y in zip(jax.tree.leaves(a), jax.tree.leaves(b)))
@@ -149,6 +159,7 @@ def main():
     stacked0 = je.init_stacked(SEEDS, hz.OBS_DIM, hz.ACTION_DIM, qc_cfg,
                                wm_cfg, num_dyn=hz.NUM_DYN)
     full, _ = run_updates(stacked0, SEEDS, qc_step, wm_step, 0, 100)
+    full = to_host(full)
 
     half, gens = run_updates(stacked0, SEEDS, qc_step, wm_step, 0, 50)
     with tempfile.NamedTemporaryFile(suffix='.ckpt', delete=False) as f:
@@ -172,6 +183,7 @@ def main():
             resumed, _ = wm_step(resumed, wb, step_keys(2, SEEDS, step))
         resumed, _ = qc_step(resumed, qb, step_keys(1, SEEDS, step))
     os.unlink(ckpt_path)
+    resumed = to_host(resumed)
     e9 = tree_equal(full, resumed)
     e9_msg = 'bitwise identical' if e9 else \
         f'MISMATCH, max rel {tree_max_rel(full, resumed):.3g}'
@@ -185,19 +197,25 @@ def main():
     assert tree_equal(jax.tree.map(lambda x: x[0], alone),
                       jax.tree.map(lambda x: x[3], stacked0)), \
         'seed-3 init differs alone vs batched'
+    del full, resumed, half, loaded
     alone300, _ = run_updates(alone, [3], qc_step, wm_step, 0, 300)
+    alone300 = to_host(alone300)
     all300, _ = run_updates(stacked0, SEEDS, qc_step, wm_step, 0, 300)
-    rel = tree_max_rel(jax.tree.map(lambda x: x[0], alone300),
-                       jax.tree.map(lambda x: x[3], all300))
+    row3 = to_host(jax.tree.map(lambda x: x[3], all300))
+    del all300
+    rel = tree_max_rel(jax.tree.map(lambda x: x[0], alone300), row3)
     print(f'B1 (update half): seed 3 alone vs inside the {N_SEEDS}-seed '
           f'process, 300 updates: max param rel diff {rel:.3g} '
           f'(bound 1e-6); the 50-env-step half runs in b1_env')
     ok &= rel < 1e-6
 
     # ---------------------------------------------------------------- B2
+    del alone300, row3
     base, _ = run_updates(stacked0, SEEDS, qc_step, wm_step, 0, 10)
+    base = to_host(base)
     pert, _ = run_updates(stacked0, SEEDS, qc_step, wm_step, 0, 10,
                           perturb_seed0_at=5)
+    pert = to_host(pert)
     seed1_same = tree_equal(jax.tree.map(lambda x: x[1], base),
                             jax.tree.map(lambda x: x[1], pert))
     seed0_diff = not tree_equal(jax.tree.map(lambda x: x[0], base),
