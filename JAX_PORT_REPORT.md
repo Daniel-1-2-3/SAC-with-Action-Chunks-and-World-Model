@@ -119,10 +119,39 @@ E1-E10 checks as new code.
 
 ## What one TD-MPC2 update launches (and what the JAX update must fuse)
 
-Daniel's pod steady-state profile (his paste): world-model update median
-86.51 ms, of which the nested sections account for only ~5 ms
-(novelty reference 3.83 ms, replay sampling 1.24 ms). The remaining
-~81 ms is the update itself. Read in code, one
+Daniel's pod steady-state profile, pasted verbatim:
+
+```
+profile over 2000 offline + 2000 online steps (start_training 0):
+  env_stepping                       6.4 s over   2000 calls
+  training_updates                 102.4 s over   4000 calls
+  world_model_updates              176.8 s over   2000 calls
+  candidate_scoring                  3.3 s over    400 calls
+  evaluation                        77.9 s over      2 calls
+  evaluation_env_inside             64.4 s over  40000 calls (already inside evaluation above)
+  evaluation_scoring_inside         12.3 s over   8000 calls (already inside evaluation above)
+  wm_novelty_reference_inside        7.8 s over   2000 calls (already inside world_model_updates above)
+  wm_replay_sampling_inside          2.6 s over   2002 calls (nearly all inside world_model_updates above; a few calls come from periodic diagnostics)
+  other (loop, logging)             24.5 s
+  wall total                       391.3 s
+
+steady state per call (first 200 calls per section excluded; compile/warmup lives there):
+  env_stepping                 median     3.23 ms | p90     3.47 ms over   1800 calls
+  training_updates             median    25.17 ms | p90    27.12 ms over   3800 calls
+  world_model_updates          median    86.51 ms | p90    89.96 ms over   1800 calls
+  candidate_scoring            median     7.74 ms | p90     8.11 ms over    200 calls
+  wm_novelty_reference_inside  median     3.83 ms | p90     4.15 ms over   1800 calls
+  wm_replay_sampling_inside    median     1.24 ms | p90     1.66 ms over   1802 calls
+
+online sections, raw sum: 288.9 s
+estimated seconds per 10k ONLINE steps (steady-state median per call x the online call pattern, evaluation excluded; mean per call where a section has no steady-state sample): 732.0
+evaluation: 77.9 s over 2 evaluation(s) of 20 episodes
+```
+
+Reading: world-model update median 86.51 ms, of which the nested sections
+account for only ~5 ms (novelty reference 3.83 ms, replay sampling
+1.24 ms). The remaining ~81 ms is the update itself; warmup is excluded
+from the medians, so it is not compile time. Read in code, one
 `TDMPC2Model.update` with this config (q_mode 'step', B=256, horizon H=5,
 num_q=5, explore arm num_dyn=4) runs, in order:
 
