@@ -1,0 +1,129 @@
+# JAX port report
+
+Reference: the PyTorch code on branch `jax-engine` (unchanged from
+`wm-explore` at the time of writing). The PyTorch code stays the reference
+and must not change behaviour; all new code goes in `jax_engine/` and new
+entry points. Line numbers below are against this branch's files.
+
+## Part A: inventory of components to port
+
+Each entry names the PyTorch reference (file:lines) the JAX side must
+match. "Match" is defined by the equivalence checks E1-E10 in the brief,
+with weights converted from a PyTorch export.
+
+### 1. Networks - QC-FQL side (`sac_chunked/sac_chunk_agent.py`)
+
+| component | reference | notes for the port |
+|---|---|---|
+| custom Linear init `_reference_init` | sac_chunk_agent.py:20-28 | Xavier-uniform weights + zero bias on EVERY Dense layer, output layers included (it already mirrors flax `default_init`; the JAX side uses variance_scaling(1.0,'fan_avg','uniform') and must NOT fall back to flax Dense's LeCun-normal default) |
+| MLP builder `build_mlp` | sac_chunk_agent.py:30-43 | Dense -> GELU -> LayerNorm per hidden layer, no output activation; LayerNorm eps must match torch's 1e-5, not flax's 1e-6 |
+| `ActorVectorField` | sac_chunk_agent.py:44-60 | one class, two uses: flow BC velocity field (with_time=True) and one-step actor (with_time=False) |
+| `ChunkCritic` ensemble | sac_chunk_agent.py:62-74 | ensemble of independent critic MLPs over (feat, flat chunk) |
+| `ChunkAgent` construction | sac_chunk_agent.py:76-146 | parameter grouping, the three Adam optimizers (record lr/betas/eps per optimizer in Part B), target-critic copy |
+
+### 2. Networks - TD-MPC2 world model (`tdmpc/model.py`)
+
+| component | reference | notes for the port |
+|---|---|---|
+| `symlog`/`symexp` | model.py:37-44 | |
+| `two_hot` / `from_two_hot` / `soft_ce` | model.py:45-78 | bin count, vmin/vmax, symlog-spaced grid |
+| TD-MPC2 weight init | model.py:93-104, 180-195, 274 | trunc_normal std 0.02 (with torch's +/-2 std truncation), zeroed last layers of value heads and reward head |
+| `SimNorm` | model.py:105-121 | softmax over dim-8 simplices |
+| `NormedLinear` | model.py:123-153 | LayerNorm + Mish; exact Mish definition and LayerNorm eps go in Part B |
+| `mlp` builder | model.py:140-153 | |
+| `EnsembleMLP` | model.py:155-220 | heads evaluated in one batched call; `zero_output` model.py:192-194 |
+| `TDMPC2Nets` | model.py:222-393 | encoder :294-296; dynamics ensemble `next_all`/`next` :297-306 (num_dyn=4; mean of heads stays on the SimNorm simplices); reward head :308-313; policy prior `pi` :315-336 (squashing, log-std bounds); Q heads + targets `q_logits`/`q_values`/`q_subset` :337-393 (min vs mean differs BY CALL SITE - record each call site's rule in Part B) |
+
+### 3. Losses and single update steps
+
+QC-FQL side:
+
+| component | reference | notes |
+|---|---|---|
+| chunk TD target | sac_chunk_agent.py:193-199 + experiment.py:128-134 | n-step discount per chunk, target critic aggregation |
+| critic update | sac_chunk_agent.py:283-356 | ensemble loss, weighting, grad flow |
+| flow BC loss | sac_chunk_agent.py:357-372 | time sampling, interpolation, noise distribution |
+| flow action generation | sac_chunk_agent.py:167-180 | Euler integration, `flow_steps` 10, time grid |
+| actor update | sac_chunk_agent.py:373-448 | one-step distillation + Q term, BC weight alpha 300 |
+| joint update order | sac_chunk_agent.py:221-282 | what updates before what, which tensors detach |
+| target update | sac_chunk_agent.py:458-462 | tau, which parameters |
+| `agent_update` orchestration | experiment.py:155-186 | replay sampling rule for critic/actor batches, bc batch |
+
+TD-MPC2 side (`tdmpc/agent.py`):
+
+| component | reference | notes |
+|---|---|---|
+| `RunningScale` | agent.py:20-46 | percentile scale for the prior loss |
+| optimizer construction | agent.py:110-124 | encoder at lr*enc_lr_scale, prior has its OWN Adam with eps 1e-5 |
+| `_td_target` | agent.py:272-284 | min over two random target Q heads at a sampled prior action |
+| `update` | agent.py:285-356 | order: losses -> novelty hook (:322-323) -> backward -> clip_grad_norm (:326-328) -> step -> prior update -> target soft-update |
+| `_losses` | agent.py:452-493 | rho-discounted consistency/reward/value on one latent rollout; rollout through the ensemble mean |
+| `_chunk_value_loss` | agent.py:494-532 | chunk q_mode value loss on the QC critic's chunk batch |
+| prior losses + update | agent.py:533-622 | `_pi_loss` :533-541, `_pi_loss_chunk` :542-566, `_update_pi` :567-622 |
+| target soft update | agent.py:623-626 | |
+| novelty reference machinery (explore arm only) | agent.py:357-451 | `reward_weights` :357-382, `reduce_disagreement` :383-392, `path_disagreement` :393-423, `update_novelty_reference` :424-451 (EMA 0.99/0.01, ref_mode 'rollout', guarded by `track_novelty_reference`) |
+
+### 4. Candidate generation, best-of-16, explore bonus, bandit
+
+| component | reference | notes |
+|---|---|---|
+| candidate noise + chunk sampling | sac_chunk_agent.py:153-166 | `noise` (standard normal, chunk_dim), `sample_chunk` (clamp +/-1) |
+| `act` | sac_chunk_agent.py:181-192 | |
+| selector construction | wm/chunk_selector.py:36-115 | all explore knobs |
+| `score_candidates` | wm/chunk_selector.py:242-260 | best-of-16 critic scoring |
+| `select` | wm/chunk_selector.py:261-307 | bonus only when collecting; eval_mode is always pure argmax |
+| `_select_uncertainty_scaled` | wm/chunk_selector.py:308-438 | sigma_Q = population std of the 16 critic values; nu = clamp(d/d_ref - 1, 0, nu_cap) |
+| `_candidate_disagreement` | wm/chunk_selector.py:439-444 | calls `path_disagreement` |
+| episode bandit | wm/chunk_selector.py:116-241 | `report_episode_return` :120-148, `begin_episode` :153-210 (sliding-window UCB, window 40, c 1.0, means normalized by the window's return range), `gate` :211-215, `report_episode_discounted` :216-234, `pop_stats` :235-241 |
+| model rollouts used in selection | tdmpc/agent.py:159-271 | `encode` :159-164, `rollout_chunk` :165-193, `imagine_chunk` :194-207, `rollout_pi_chunk` :208-227, `terminal_value` :228-242, `chunk_q` :259-271 |
+
+### 5. Replay
+
+| component | reference | notes |
+|---|---|---|
+| buffer layout | sac_chunked/replay.py:20-66 | slot-major flat chunk layout: `action[window].reshape(B, h*action_dim)` |
+| `add` | replay.py:70-89 | |
+| `seed_from_offline` | replay.py:90-126 | offline dataset ingest; the JAX engine stores the 3M-transition dataset ONCE on the GPU, shared by all seeds; only online buffers are per seed |
+| `_starts` (offline/online mixing) | replay.py:127-148 | critic/actor use this reference rule; the world model's windows use `tdmpc.online_frac` 0.5 |
+| `sample_chunks` | replay.py:149-173 | chunk flattening order, per-chunk discount/mask |
+| `_windows` / `sample_model_windows` | replay.py:174-201 | |
+| dataset loader + sha256 gate | experiment.py:54-74 (loader today) | to be written for the JAX engine: print path + sha256, refuse a mismatch (official hash from Daniel - still pending) |
+
+### 6. Training loop, evaluation, checkpointing
+
+| component | reference | notes |
+|---|---|---|
+| config loading | experiment.py:35-47 | shared config keys keep names and meanings |
+| `build_env` + noise wrapper | experiment.py:54-74, helpers/execution_noise.py:1-36 | sigma 0 pass-through; env seeding must match exactly; one CPU subprocess env per seed in the JAX engine |
+| `Arm` base + save | experiment.py:75-154 | build order (model before selector) |
+| `run` | experiment.py:187-445 | offline loop :308-330 (model update every `train_every`, metrics every `log_every`), online loop :331-445, `run_eval` :262-293 (bonus always off), `upload_checkpoints` :294-306 (wandb artifact + verified upload), `begin_episode` :344- |
+| eval loop | sac_chunked/evaluation_chunk.py:12-105 | chunk open-loop execution, success rule |
+| eval CSV | evaluation_chunk.py:106-129 | |
+| checkpoint contents | sac_chunk_agent.py:463-478, tdmpc/agent.py:632-638 | JAX checkpoints must hold: all parameters, all optimizer states, RNG keys, bandit state, novelty EMA |
+| arms + entry points | arms/combined.py:16-25, arms/wm_explore.py:48-110, train_combined.py, train_wm_explore.py | JAX engine gets its own entry points; `control` = beta 0 |
+
+### 7. Seed batching (new - no PyTorch reference)
+
+vmap over a leading seed axis of every parameter and optimizer-state tree;
+explicit JAX keys split per seed and per use, with each seed's stream
+independent of how many seeds share the process; one shared offline dataset
+on device; per-seed online buffers; one subprocess MuJoCo env per seed,
+stepped in parallel; checks B1-B4 of the brief.
+
+### 8. Prior art
+
+`combined_jax` (around commit `b9981bf`) is an old JAX port of the combined
+arm with a `--use_wm` flag. It was never validated against the PyTorch
+code. Pieces may be reused, but every reused piece goes through the same
+E1-E10 checks as new code.
+
+## Part B: numeric checks (filled in during the port)
+
+One row per item from the brief's trap list - LayerNorm eps, every init,
+activation definitions, Adam hyperparameters and clipping, target update
+rates, two-hot/symlog details, ensemble aggregation per call site, flow
+time discretisation, observation normalisation, action clipping, chunk
+flattening, discount / chunk length 5 / alpha 300 / best-of-16 / q_agg,
+matmul precision - each with PyTorch file:line, JAX file:line, and the
+check result. To be filled as each component ports; nothing is marked
+checked without the comparison output.
