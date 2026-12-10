@@ -226,12 +226,31 @@ unless stated); the pod rerun comes at stop point 2.
 | one-step actor noise | standard normal (B, chunk_dim) (:153-154); eval samples noise too (:181-190) | explicit noise inputs | E1, E3 |
 | action clipping | clamp +/-1 at sample_chunk and flow end; distill on UNCLIPPED output, Q term on CLIPPED (:159-164, 408-418) | qc.py qc_losses | E1, E2, E3 |
 | obs normalisation | none (raw observations everywhere) | none | read in code |
-| chunk flattening | slot-major reshape(B, h*action_dim) (replay.py:166) | replay port pending (component 4) | pending |
+| chunk flattening | slot-major reshape(B, h*action_dim) (replay.py:166) | jax_engine/replay.py gather_chunks | E7 (bitwise) |
+| ring semantics at full capacity | capacity = max(cfg 2M, dataset+1) (experiment.py:237); cursor starts at dataset %% capacity, size = max(idx, size) (replay.py:80-81, 111-112) | jax_engine/replay.py: shared offline region + per-seed overlay reproducing the exact ring | E7 (bitwise, both regimes) |
 | dropout | Q ensemble first hidden layer only, p=0.01, train mode only (model.py:205-206); the masks are the only stochastic difference between eval and train forwards | explicit dropout_mask inputs; harness replays torch's masks | E2, E3 |
 | discount / chunk_len / alpha / best-of-16 / q_agg | gamma 0.99, chunk_len 5, alpha 300, select_n 16, q_agg mean (configs.yaml) | same config keys consumed | config read; selection port pending |
 | matmul precision | torch set_float32_matmul_precision('highest') in every check | jax_default_matmul_precision 'highest' | all checks |
 | RunningScale | 5-95% quantile span (torch.quantile linear interpolation), clamp min 1, EMA tau, isfinite guard, input cast to f32 (agent.py:20-44) | wm.py running_scale_update (same f32 cast) | E3 |
 | novelty reference | nonzero-gather + .item() EMA (agent.py:424-450) | mask-weighted mean, EMA as carried scalar (identical value - path_disagreement is row-wise) | E3 (wm/novelty_ema row) |
+
+### A reference behavior worth knowing (read in code, E7-verified)
+
+When the dataset has at least `chunk.replay_capacity` (2M) rows, the
+capacity rule `max(2M, dataset+1)` makes the ring wrap after ONE online
+add: the write cursor lands back at slot 0, `size` never grows past the
+dataset, so (a) the online region `[offline_size, size - span]` is empty
+forever and EVERY `online_frac` - including `tdmpc.online_frac 0.5` -
+falls back to uniform (replay.py:137-142), (b) online transitions
+OVERWRITE the oldest offline slots and are reachable only there, and (c)
+the very first online transition (the slot at `dataset` index) is never
+sampled at all, because `size` stays at the dataset length. If the
+official cube-triple npz really holds 3M transitions (the brief says so;
+the sandbox copy is a truncated 150k-row stand-in with a different hash,
+so it cannot confirm), the reference runs - the Sep 15 explore run
+included - operated in this regime, and the port reproduces it exactly
+(E7 'wrap'). Flagged for Daniel at stop point 2; the port CHANGES NOTHING
+about it.
 
 ### Check results so far (local sandbox, CPU; pod rerun at stop point 2)
 
