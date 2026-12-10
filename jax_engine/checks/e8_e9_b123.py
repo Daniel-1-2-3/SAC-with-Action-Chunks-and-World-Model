@@ -227,9 +227,10 @@ def main():
     # ---------------------------------------------------------------- B3
     print(f'B3: jit cache sizes after all of the above -- qc_step: '
           f'{qc_step._cache_size()}, wm_step: {wm_step._cache_size()} '
-          f'(1 per distinct seed-count shape: the 6-seed and the 1-seed '
-          f'B1 run; no growth across 300+ repeated steps)')
-    ok &= qc_step._cache_size() <= 2 and wm_step._cache_size() <= 2
+          f'(1 per distinct seed-count shape: the 6-seed runs and the '
+          f'1-seed B1 run; no growth across 300+ repeated steps of one '
+          f'shape)')
+    ok &= qc_step._cache_size() == 2 and wm_step._cache_size() == 2
 
     if ok:
         print('\nE8, E9, B1(update half), B2, B3 PASSED')

@@ -60,8 +60,12 @@ def init_seed(key, obs_dim, action_dim, qc_cfg, wm_cfg, num_dyn):
                    {k: wm_params[k] for k in ('dynamics', 'reward', 'Qs')}),
                'pi': optim.adam_init(wm_params['pi_net'])},
     }
+    # Explicit dtypes keep every leaf STRONG-typed: a weak-typed scalar
+    # (e.g. jnp.asarray(1e-8)) becomes strong after the first update and
+    # the jitted step would carry two cache entries per seed count.
     return {'qc': qc_params, 'wm': wm_params, 'opt': opt,
-            'scale': jnp.ones(()), 'ema': jnp.asarray(1e-8)}
+            'scale': jnp.ones((), jnp.float32),
+            'ema': jnp.asarray(1e-8, jnp.float32)}
 
 
 def init_stacked(seeds, obs_dim, action_dim, qc_cfg, wm_cfg, num_dyn):
