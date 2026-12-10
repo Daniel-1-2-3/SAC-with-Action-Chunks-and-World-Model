@@ -58,6 +58,10 @@ def timed(name, fn, evaluation_variant=None):
 
 def main(argv=None):
     print('torch.cuda.is_available():', torch.cuda.is_available())
+    if not torch.cuda.is_available() and not os.environ.get('PROFILE_ALLOW_CPU'):
+        print('no GPU: a CPU profile is meaningless for the engine decision. '
+              'Set PROFILE_ALLOW_CPU=1 to run anyway (local script test only).')
+        return 1
 
     experiment.agent_update = timed('training_updates',
                                     experiment.agent_update)
@@ -147,4 +151,4 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
-    main(sys.argv[1:])
+    sys.exit(main(sys.argv[1:]))
