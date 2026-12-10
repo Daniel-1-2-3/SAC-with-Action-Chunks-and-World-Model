@@ -1,0 +1,121 @@
+""" Best-of-N chunk selection and the explore bonus, ported from
+    wm/chunk_selector.py (score_candidates :242-258, select :260-306,
+    _select_uncertainty_scaled :308-436, _candidate_disagreement :438-444,
+    bandit begin_episode :153-208, report_episode_return :120-134,
+    gate :210-214).
+
+    The kill test's configuration is what is ported (and asserted):
+    candidate_source 'actor', novelty 'model', novelty_at 'path',
+    bonus_scale 'spread', use_rel_unc False, controller 'bandit',
+    rollout_chunks 1, q_agg 'mean'. The per-decision maths is pure and
+    jittable; the bandit is episode-level host state (one tiny object per
+    seed), exactly the reference's numpy logic.
+
+    Candidate noise is an explicit (n, chunk_dim) input: training draws it
+    from a jax key, the equivalence harness replays torch's draw.
+"""
+
+import jax.numpy as jnp
+import numpy as np
+
+from jax_engine import nets as jn
+from jax_engine import qc as jqc
+from jax_engine import wm as jwm
+
+
+def score_candidates(params, feat, cand_noise, q_agg='mean'):
+    """ chunk_selector.score_candidates (:242-258), candidate_source
+        'actor': n one-step samples at the same state, scored by the online
+        QC critic. feat (obs_dim,) or (1, obs_dim). Returns
+        (cands (n, chunk_dim), qs (ensemble, n, 1), critic_score (n,)). """
+    n = cand_noise.shape[0]
+    feat_n = jnp.broadcast_to(feat.reshape(1, -1), (n, feat.shape[-1]))
+    cands = jnp.clip(jn.actor_vf_apply(params['actor_onestep_flow'], feat_n,
+                                       cand_noise), -1.0, 1.0)
+    qs = jn.critic_apply(params['critic'], feat_n, cands)
+    critic_score = jqc.agg(qs, q_agg).squeeze(-1)
+    return cands, qs, critic_score
+
+
+def explore_bonus(wm_params, feat_n, cands, qs, critic_score, novelty_ema,
+                  g, beta, nu_cap, chunk_len, action_dim):
+    """ _select_uncertainty_scaled's scoring (:349-369) for bonus_scale
+        'spread', novelty 'model', use_rel_unc False:
+
+            bonus_i = beta * g * sigma_Q * nu_i
+            nu_i    = clamp(d_i / max(ema, 1e-10) - 1, 0, nu_cap)
+            sigma_Q = population std of the n critic scores
+
+        d_i is path_disagreement over the candidate's own actions from the
+        encoded real state (:438-444). Returns (score, bonus, nu). """
+    n = cands.shape[0]
+    acts = cands.reshape(n, chunk_len, action_dim)
+    z = jn.encode(wm_params, feat_n)
+    d = jwm.path_disagreement(wm_params, z, acts)
+    ratio = d / jnp.maximum(novelty_ema, 1e-10)
+    nu = jnp.clip(ratio - 1.0, 0.0, nu_cap)
+    sigma_q = critic_score.std()
+    bonus = beta * g * sigma_q * nu
+    return critic_score + bonus, bonus, nu
+
+
+def select_index(params, wm_params, feat, cand_noise, novelty_ema, g, cfg,
+                 collecting=True):
+    """ One decision (select :260-306): the executed candidate's index.
+        beta == 0, eval, or collecting=False -> pure critic argmax (the
+        control arm / eval path: bit-identical scoring, no model call).
+        torch.argmax and jnp.argmax both take the FIRST maximum, so ties
+        resolve identically. """
+    cands, qs, critic_score = score_candidates(params, feat, cand_noise,
+                                               cfg['q_agg'])
+    if cfg['beta'] > 0.0 and collecting:
+        n = cands.shape[0]
+        feat_n = jnp.broadcast_to(feat.reshape(1, -1), (n, feat.shape[-1]))
+        score, _, _ = explore_bonus(wm_params, feat_n, cands, qs,
+                                    critic_score, novelty_ema, g,
+                                    cfg['beta'], cfg['nu_cap'],
+                                    cfg['chunk_len'], cfg['action_dim'])
+        return jnp.argmax(score), cands
+    return jnp.argmax(critic_score), cands
+
+
+class EpisodeBandit:
+    """ The episode-level explore/exploit bandit (controller 'bandit'),
+        verbatim from chunk_selector.py: report_episode_return :132-134,
+        begin_episode :181-200, gate :212-213. Host-side state, one per
+        seed; numpy only. """
+
+    def __init__(self, window, c):
+        self.window = int(window)
+        self.c = float(c)
+        self.pulls = []
+        self.arm = 1
+
+    def report_episode_return(self, ep_return):
+        self.pulls.append((self.arm, float(ep_return)))
+
+    def begin_episode(self):
+        window = self.pulls[-self.window:]
+        n_total = len(window)
+        means, counts = {}, {}
+        for k in (0, 1):
+            rs = [r for a, r in window if a == k]
+            counts[k] = len(rs)
+            if rs:
+                means[k] = float(np.mean(rs))
+        untried = [k for k in (0, 1) if counts[k] == 0]
+        if untried:
+            arm = untried[0]
+        else:
+            rets = np.asarray([r for _, r in window])
+            rng_ = max(float(rets.max() - rets.min()), 1e-8)
+            score = {k: means[k] / rng_
+                     + self.c * np.sqrt(2.0 * np.log(n_total) / counts[k])
+                     for k in (0, 1)}
+            arm = 1 if score[1] >= score[0] else 0
+        self.arm = int(arm)
+        return self.arm
+
+    @property
+    def gate(self):
+        return float(self.arm)
