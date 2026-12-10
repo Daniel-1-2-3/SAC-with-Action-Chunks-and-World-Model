@@ -71,6 +71,22 @@ defaults:
     checkpoint: ''
     out_path: ''
 
+  # Critic-gated chunk switching (evaluation only, evaluate_gated.py).
+  # mode: full_chunk, every_step, gated (uses margin) or distance (uses
+  # weight). reset_offset is added to the reset seeds (0 for test
+  # episodes, 100000 for calibration). record_gaps stores every gap and
+  # chosen-candidate distance at decisions with a plan present
+  # (calibration only; it makes the files big).
+  gate:
+    mode: full_chunk
+    margin: 0.0
+    weight: 0.0
+    episodes: 200
+    reset_offset: 0
+    candidate_seed_base: 90001
+    out_path: ''
+    record_gaps: False
+
   # ---------------------------------------------------------------------
   # QC-FQL, ported from github.com/ColinQiyangLi/qc (agents/acfql.py,
   # actor_type=distill-ddpg). Shared by EVERY arm.
