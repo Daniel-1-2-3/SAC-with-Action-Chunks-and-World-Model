@@ -8,12 +8,31 @@
     `_orig_mod` the same way the repo's load_state_dict_all does.
 """
 
+import contextlib
+
 import jax.numpy as jnp
 import numpy as np
 import torch
 
+_GRAD_MODE = False
+
+
+@contextlib.contextmanager
+def grads_mode():
+    """ Inside this context, every from_* reads .grad instead of the value,
+        so torch gradients land in the SAME pytree structure the params use
+        (for the E2 per-tensor comparison). """
+    global _GRAD_MODE
+    _GRAD_MODE = True
+    try:
+        yield
+    finally:
+        _GRAD_MODE = False
+
 
 def _np(t):
+    if _GRAD_MODE:
+        t = torch.zeros_like(t) if t.grad is None else t.grad
     return np.ascontiguousarray(t.detach().cpu().numpy())
 
 

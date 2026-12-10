@@ -173,13 +173,57 @@ quantile, and the target lerp. Metrics leave the device only every
 `vmap`. XLA sees one graph, so there are no compiled-island boundaries,
 no eager optimizer glue, and no per-update sync.
 
-## Part B: numeric checks (filled in during the port)
+## Part B: numeric checks
 
-One row per item from the brief's trap list - LayerNorm eps, every init,
-activation definitions, Adam hyperparameters and clipping, target update
-rates, two-hot/symlog details, ensemble aggregation per call site, flow
-time discretisation, observation normalisation, action clipping, chunk
-flattening, discount / chunk length 5 / alpha 300 / best-of-16 / q_agg,
-matmul precision - each with PyTorch file:line, JAX file:line, and the
-check result. To be filled as each component ports; nothing is marked
-checked without the comparison output.
+Each row: trap | PyTorch | JAX | checked by. All checks ran in the local
+sandbox JAX venv (CPU jax + CPU torch, matmul precision `highest`, float32
+unless stated); the pod rerun comes at stop point 2.
+
+| trap | PyTorch | JAX | checked by |
+|---|---|---|---|
+| LayerNorm eps | nn.LayerNorm default 1e-5 (sac_chunk_agent.py:40, model.py:129) and the explicit 1e-5 in EnsembleMLP (model.py:212) | nets.py LN_EPS=1e-5 everywhere (flax's 1e-6 is NOT used - no flax) | E1 |
+| GELU | nn.GELU() exact erf (sac_chunk_agent.py:36) | jax.nn.gelu(approximate=False) (nets.py gelu; jax's default is the tanh approximation) | E1 |
+| Mish | nn.Mish / F.mish (model.py:130, 213) | x*tanh(softplus(x)) (nets.py mish) | E1 |
+| QC init | Xavier-uniform weight + zero bias on every Dense (sac_chunk_agent.py:20-28) | qc_init_linear (nets.py) | by construction; E1/E2/E3 run on converted weights |
+| TD-MPC2 init | trunc_normal std 0.02, ABSOLUTE bounds [-2,2] = +/-100 sigma, zero bias; reward/Q output layers zeroed; target copied after zeroing (model.py:96-102, 270-282) | tdmpc_init_linear / ensemble_init / tdmpc_nets_init (nets.py) | by construction (same effective distribution); equivalence checks use converted weights |
+| Adam | torch formula: denom = sqrt(v)/sqrt(1-b2^t) + eps, step lr/(1-b1^t); bias corrections in PYTHON double | optim.adam_step, bias corrections via -expm1(t*log(b)) in the widest dtype (a traced f32 pow lost ~1e-5 rel through 1-b2^t and failed E3-float64 until fixed) | E3 float64 (worst 7.4e-9); isolated 1-tensor test |
+| eps placement | torch adds eps AFTER the bias-corrected sqrt | same (optax.adam differs; not used) | E3 float64 |
+| grad clip | clip_grad_norm_: global L2, scale max_norm/(norm+1e-6) iff norm>max_norm, over the main group (agent.py:327) and pi_net (:604) separately; QC has NO clipping | optim.clip_by_global_norm at the same two sites; none in qc.py | E3 |
+| per-module lr | encoder lr*enc_lr_scale, rest lr, prior own Adam eps 1e-5 (agent.py:110-123) | wm.py wm_update: two adam_step calls + pi adam eps 1e-5 | E3 float64 |
+| target updates | QC polyak tau 0.005 (sac_chunk_agent.py:458-461); WM lerp tau 0.01 (agent.py:622-625), target heads never trained, never dropout (model.py:280-290) | qc.py / wm.py, dropout masks never applied to target heads (nets.py q_logits) | E3 |
+| two-hot / symlog | model.py:37-78 incl. the (idx+1)%num_bins wrap, bins linspace(-10,10,101) | nets.py symlog/two_hot/from_two_hot/soft_ce | E2 (losses), E3 |
+| ensemble aggregation per call site | TD target: min of 2 RANDOM target heads (agent.py:281-282); prior loss: avg of 2 random heads (:539); QC q_agg: mean of all (chunk_target_values :198, actor Q term :255) | same sites; the random head picks are explicit idx inputs | E2, E3 |
+| flow discretisation | 10 Euler steps, t=i/flow_steps, velocity DIVIDED by flow_steps, one clip at the end, no_grad target (sac_chunk_agent.py:167-178) | qc.py flow_actions + stop_gradient | E1 (flow row), E2, E3 |
+| one-step actor noise | standard normal (B, chunk_dim) (:153-154); eval samples noise too (:181-190) | explicit noise inputs | E1, E3 |
+| action clipping | clamp +/-1 at sample_chunk and flow end; distill on UNCLIPPED output, Q term on CLIPPED (:159-164, 408-418) | qc.py qc_losses | E1, E2, E3 |
+| obs normalisation | none (raw observations everywhere) | none | read in code |
+| chunk flattening | slot-major reshape(B, h*action_dim) (replay.py:166) | replay port pending (component 4) | pending |
+| dropout | Q ensemble first hidden layer only, p=0.01, train mode only (model.py:205-206); the masks are the only stochastic difference between eval and train forwards | explicit dropout_mask inputs; harness replays torch's masks | E2, E3 |
+| discount / chunk_len / alpha / best-of-16 / q_agg | gamma 0.99, chunk_len 5, alpha 300, select_n 16, q_agg mean (configs.yaml) | same config keys consumed | config read; selection port pending |
+| matmul precision | torch set_float32_matmul_precision('highest') in every check | jax_default_matmul_precision 'highest' | all checks |
+| RunningScale | 5-95% quantile span (torch.quantile linear interpolation), clamp min 1, EMA tau, isfinite guard, input cast to f32 (agent.py:20-44) | wm.py running_scale_update (same f32 cast) | E3 |
+| novelty reference | nonzero-gather + .item() EMA (agent.py:424-450) | mask-weighted mean, EMA as carried scalar (identical value - path_disagreement is row-wise) | E3 (wm/novelty_ema row) |
+
+### Check results so far (local sandbox, CPU; pod rerun at stop point 2)
+
+- E1 PASSED: worst network td_q_values at rel 1.45e-6 (bound 1e-5),
+  converter round-trip bitwise exact.
+- E2 PASSED: worst tensor wm/encoder blocks[0] w at rel 2.64e-6
+  (bound 1e-4).
+- E3 float32 AS SPECIFIED: FAILED at qc critic lin[3].w, rel 3.6e-3
+  (bound 1e-5) - see below, awaiting Daniel's ruling.
+- E3 float64 (same code, double precision): PASSED, worst rel 7.4e-9.
+
+### E3 float32: the framework difference, named (awaiting ruling)
+
+Gradients at the failing update match to rel 1.7e-6 (E2 on the same
+batch/noise). The divergence enters at Adam's FIRST step, which computes
+g/(|g|+eps): for elements whose true gradient is numerically zero, the two
+frameworks' float32 reduction orders leave opposite-signed noise
+(measured worst element: g_torch=-3.86e-08 vs g_jax=+1.50e-09), and the
+step turns that sign into a full +/-lr move (measured param diff 2.78e-4
+with lr 3e-4). Separately, applying the JAX Adam to torch's own gradients
+reproduces torch's step to rel 6.9e-6 (<1e-5), so the optimizer itself is
+not the source. In float64 the noise floor drops below the eps scale and
+the whole check passes at 7.4e-9. This is inherent to comparing two
+float32 implementations through a first Adam step, not a porting error.
