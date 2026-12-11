@@ -34,8 +34,18 @@ def main():
     ap.add_argument('--warmup', type=int, default=1000)
     ap.add_argument('--steps', type=int, default=5000)
     ap.add_argument('--split-steps', type=int, default=500)
+    ap.add_argument('--parse-only', action='store_true',
+                    help='print the parsed arguments and exit (command '
+                         'verification)')
     ap.add_argument('overrides', nargs='*')
-    args = ap.parse_args()
+    args, unknown = ap.parse_known_args()
+    for u in unknown:
+        if not u.startswith('--'):
+            ap.error(f'unrecognized argument: {u}')
+    args.overrides = list(args.overrides) + list(unknown)
+    if args.parse_only:
+        print(f'parse OK: overrides={args.overrides}')
+        raise SystemExit(0)
 
     import pathlib
 

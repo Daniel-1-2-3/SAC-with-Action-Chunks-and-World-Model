@@ -30,23 +30,29 @@ def read_evals(path):
 
 
 def read_metrics(path, keys):
-    rows = []
+    """ Per key: a sorted list of (step, value) -- rows that lack a key
+        (the reference's eval rows, or an arm that trains no world model)
+        simply contribute nothing for it. """
+    series = {k: [] for k in keys}
     with open(path) as f:
         for line in f:
             d = json.loads(line)
-            rows.append((int(d['step']),
-                         tuple(d.get(k) for k in keys)))
-    rows.sort()
-    return rows
+            if 'step' not in d:
+                continue
+            for k in keys:
+                if d.get(k) is not None:
+                    series[k].append((int(d['step']), float(d[k])))
+    for k in keys:
+        series[k].sort(key=lambda r: r[0])
+    return series
 
 
-def at_or_before(rows, step):
+def at_or_before(series, key, step):
     best = None
-    for s, vals in rows:
-        if s <= step and all(v is not None for v in vals):
-            best = vals
+    for s, v in series[key]:
         if s > step:
             break
+        best = v
     return best
 
 
@@ -74,21 +80,32 @@ def main():
     if missing:
         print(f'WARNING: eval steps present in only one run: {missing}')
 
+    def cell(a, b, w):
+        if a is None or b is None:
+            at = '   --' if a is None else f'{a:9.4f}'
+            bt = '   --' if b is None else f'{b:9.4f}'
+            return f'{at}/{bt} {"--":>{w}}'
+        return f'{a:9.4f}/{b:9.4f} {b - a:+{w}.4f}'
+
     hdr = (f'{"step":>8} | {"success t/j":>15} {"diff":>7} | '
-           f'{"return t/j":>17} {"diff":>8} | {"critic_q t/j":>19} '
-           f'{"diff":>9} | {"wm_value t/j":>19} {"diff":>9}')
+           f'{"return t/j":>17} {"diff":>8} | '
+           f'{"critic_q t/j & diff":>29} | {"wm_value t/j & diff":>29}')
     print(hdr)
     for s in steps:
         ts, tr = t_evals[s]
         js, jr = j_evals[s]
-        tm = at_or_before(t_m, s)
-        jm = at_or_before(j_m, s)
-        tq, tw = (tm if tm else (float('nan'),) * 2)
-        jq, jw = (jm if jm else (float('nan'),) * 2)
+        tq = at_or_before(t_m, 'sac/critic_q', s)
+        jq = at_or_before(j_m, 'sac/critic_q', s)
+        tw = at_or_before(t_m, 'wm/diagnosis/td_target_mean', s)
+        jw = at_or_before(j_m, 'wm/td_target_mean', s)
         print(f'{s:>8} | {ts:7.3f}/{js:7.3f} {js - ts:+7.3f} | '
               f'{tr:8.2f}/{jr:8.2f} {jr - tr:+8.2f} | '
-              f'{tq:9.4f}/{jq:9.4f} {jq - tq:+9.4f} | '
-              f'{tw:9.4f}/{jw:9.4f} {jw - tw:+9.4f}')
+              f'{cell(tq, jq, 9)} | {cell(tw, jw, 9)}')
+    if not t_m['wm/diagnosis/td_target_mean']:
+        print('\nNOTE: the reference run wrote no world-model metrics -- '
+              'train_combined.py trains NO world model. For the wm_value '
+              'column the reference counterpart is train_wm_explore.py '
+              'with --wm_explore.beta=0.')
     print('\nsanity check, not a significance test: different engines, '
           'different inits, same algorithm -- the curves should tell the '
           'same story, not match pointwise.')

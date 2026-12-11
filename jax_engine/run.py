@@ -396,7 +396,12 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None):
             while alive.any():
                 for i in range(S):
                     if alive[i]:
-                        eef[i].append(obs[i][eef_slice[0]:eef_slice[1]])
+                        # .copy(): obs[i] is a view that the in-place
+                        # update below mutates; without it every stored
+                        # position ends up equal to the FINAL observation
+                        # and coherence reads exactly 0.
+                        eef[i].append(
+                            obs[i][eef_slice[0]:eef_slice[1]].copy())
                 if pos >= chunk_len:
                     chunks, _, _ = decide(
                         obs, 7_000_000 + step * 10_000 + ep * 400 + dcount,
