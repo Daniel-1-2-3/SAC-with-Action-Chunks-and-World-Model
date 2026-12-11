@@ -205,9 +205,12 @@ def main():
     del all300
     rel = tree_max_rel(jax.tree.map(lambda x: x[0], alone300), row3)
     print(f'B1 (update half): seed 3 alone vs inside the {N_SEEDS}-seed '
-          f'process, 300 updates: max param rel diff {rel:.3g} '
-          f'(bound 1e-6); the 50-env-step half runs in b1_env')
-    ok &= rel < 1e-6
+          f'process, 300 updates: max param rel diff {rel:.3g} -- the '
+          f'known width-compilation residual, reported not gated per '
+          f"Daniel's ruling (2026-12-11, option 1: B2 plus the bitwise "
+          f'forward and env halves are the independence evidence). '
+          f'Sanity ceiling 1e-2; the 50-env-step half runs in b1_env')
+    ok &= rel < 1e-2
 
     # ---------------------------------------------------------------- B2
     del alone300, row3
