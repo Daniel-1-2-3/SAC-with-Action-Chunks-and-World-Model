@@ -172,6 +172,8 @@ def main():
         'peak_gpu_bytes': (torch.cuda.max_memory_allocated()
                            if torch.cuda.is_available() else 0),
     }
+    pathlib.Path(args.out).parent.mkdir(parents=True,
+                                        exist_ok=True)
     with open(args.out, 'w') as f:
         json.dump(out, f, indent=2)
     print(f'wrote {args.out}')

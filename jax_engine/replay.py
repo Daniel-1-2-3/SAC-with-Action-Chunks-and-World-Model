@@ -26,6 +26,7 @@
     device under jit/vmap.
 """
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -101,6 +102,25 @@ class SeedBatchedReplay:
                 'mask': 1, 'terminal': 1}
         self.online = {k: jnp.zeros((S, C, d), jnp.float32)
                        for k, d in dims.items()}
+        # The writer is jitted with the online buffers DONATED, so the
+        # write is in place. Eagerly, x.at[:, t].set(v) copies the whole
+        # (S, capacity, dim) array on every call: measured (CPU
+        # micro-bench, 2026-12-11) 1.88/11.1/105.4 ms per scatter PER KEY
+        # at capacities 5k/50k/500k -- linear in capacity, ~630 ms per env
+        # step over the six keys at the kill test's 500k. The cause of the
+        # pod bench's online-phase slowdown.
+        self._write = jax.jit(
+            lambda online, t, row: {k: online[k].at[:, t].set(row[k])
+                                    for k in online},
+            donate_argnums=0)
+        # The gathers are jitted too (the eager op chain dispatched ~30
+        # small kernels per sample). The chunk POOLING stays eager: under
+        # jit XLA fuses its multiply-adds into FMAs, which rounds
+        # differently and breaks E7's bitwise match against the numpy
+        # reference; eagerly it is a handful of ops on small (S, B, H)
+        # arrays with the exact pre-jit op order.
+        self._gather_chunks_jit = jax.jit(self._gather_chunks_impl)
+        self._gather_windows_jit = jax.jit(self._gather_windows_impl)
 
     def __len__(self):
         return self.size
@@ -109,7 +129,7 @@ class SeedBatchedReplay:
                   truncated):
         """ One lockstep env transition per seed (replay.py add :70-82).
             obs/next_obs (S, obs_dim), action (S, A), reward/terminated/
-            truncated (S,). """
+            truncated (S,). In-place on device via the donated writer. """
         assert self.n_added < self.online_capacity, 'online buffer full'
         t = self.n_added
         term = np.asarray(terminated, dtype=bool)
@@ -120,9 +140,7 @@ class SeedBatchedReplay:
                'next_obs': np.asarray(next_obs, np.float32),
                'mask': (~term).astype(np.float32).reshape(-1, 1),
                'terminal': (term | trunc).astype(np.float32).reshape(-1, 1)}
-        for k in self.online:
-            self.online[k] = self.online[k].at[:, t].set(
-                jnp.asarray(row[k]))
+        self.online = self._write(self.online, jnp.int32(t), row)
         self.n_added += 1
         self.idx = (self.idx + 1) % self.capacity
         self.size = max(self.idx, self.size)
@@ -155,57 +173,70 @@ class SeedBatchedReplay:
 
     # ------------------------------------------------------------- gathers
 
-    def _read(self, key, slots):
+    def _read_impl(self, online, n_added, key, slots):
         """ slots (S, ...) int32 -> values (S, ..., dim). A slot comes from
             the seed's online buffer iff the write cursor has passed it:
             online step t = (slot - idx0) mod capacity with t < n_added,
             where idx0 = offline_size % capacity. """
         idx0 = self.offline_size % self.capacity
         t = jnp.mod(slots - idx0, self.capacity)
-        written = t < self.n_added
+        written = t < n_added
         shared_vals = jnp.take(self.shared[key],
                                jnp.clip(slots, 0, self.offline_size - 1),
                                axis=0)
         t_safe = jnp.clip(t, 0, self.online_capacity - 1)
         online_vals = jnp.take_along_axis(
-            self.online[key],
+            online[key],
             t_safe.reshape(self.num_seeds, -1, 1).astype(jnp.int32),
             axis=1).reshape(*slots.shape, -1)
         return jnp.where(written[..., None], online_vals, shared_vals)
 
-    def gather_chunks(self, starts, gamma):
-        """ sample_chunks' outputs (replay.py:149-170) for (S, B) starts:
-            obs (S,B,obs), chunk (S,B,H*A), chunk_reward/chunk_mask/valid
-            (S,B,1), step_valid (S,B,H), next_obs (S,B,obs). """
+    def _gather_chunks_impl(self, online, n_added, starts):
+        """ The jitted READS behind sample_chunks (replay.py:149-170) for
+            (S, B) starts; the pooling happens eagerly in gather_chunks
+            (see __init__'s comment). """
         h = self.chunk_len
-        starts = jnp.asarray(starts, jnp.int32)
         window = starts[..., None] + jnp.arange(h, dtype=jnp.int32)
-        rewards = self._read('reward', window)[..., 0]
-        masks = self._read('mask', window)[..., 0]
-        terminals = self._read('terminal', window)[..., 0]
-        chunk_reward, chunk_mask, valid = pool_chunk(rewards, masks,
-                                                     terminals, gamma)
-        sv = step_valid(terminals)
-        actions = self._read('action', window)
+        read = lambda key, s: self._read_impl(online, n_added, key, s)
+        actions = read('action', window)
         S, B = starts.shape
-        chunks = actions.reshape(S, B, h * actions.shape[-1])
-        return {'obs': self._read('obs', starts),
-                'chunk': chunks, 'chunk_reward': chunk_reward,
-                'chunk_mask': chunk_mask, 'valid': valid, 'step_valid': sv,
-                'next_obs': self._read('next_obs', window[..., -1])}
+        return {'obs': read('obs', starts),
+                'chunk': actions.reshape(S, B, h * actions.shape[-1]),
+                'rewards': read('reward', window)[..., 0],
+                'masks': read('mask', window)[..., 0],
+                'terminals': read('terminal', window)[..., 0],
+                'next_obs': read('next_obs', window[..., -1])}
 
-    def gather_windows(self, starts):
+    def _gather_windows_impl(self, online, n_added, starts):
         """ _windows (replay.py:174-185) for (S, B) starts. """
         h = self.chunk_len
-        starts = jnp.asarray(starts, jnp.int32)
         window = starts[..., None] + jnp.arange(h, dtype=jnp.int32)
-        terminals = self._read('terminal', window)[..., 0]
-        return {'obs': self._read('obs', window),
-                'next_obs': self._read('next_obs', window),
-                'action': self._read('action', window),
-                'reward': self._read('reward', window),
-                'mask': self._read('mask', window),
+        read = lambda key, s: self._read_impl(online, n_added, key, s)
+        terminals = read('terminal', window)[..., 0]
+        return {'obs': read('obs', window),
+                'next_obs': read('next_obs', window),
+                'action': read('action', window),
+                'reward': read('reward', window),
+                'mask': read('mask', window),
                 'valid': step_valid(terminals)[..., None]}
+
+    def gather_chunks(self, starts, gamma):
+        """ sample_chunks' outputs (replay.py:149-170): obs (S,B,obs),
+            chunk (S,B,H*A), chunk_reward/chunk_mask/valid (S,B,1),
+            step_valid (S,B,H), next_obs (S,B,obs). """
+        raw = self._gather_chunks_jit(self.online, jnp.int32(self.n_added),
+                                      jnp.asarray(starts, jnp.int32))
+        chunk_reward, chunk_mask, valid = pool_chunk(
+            raw['rewards'], raw['masks'], raw['terminals'], float(gamma))
+        return {'obs': raw['obs'], 'chunk': raw['chunk'],
+                'chunk_reward': chunk_reward, 'chunk_mask': chunk_mask,
+                'valid': valid, 'step_valid': step_valid(raw['terminals']),
+                'next_obs': raw['next_obs']}
+
+    def gather_windows(self, starts):
+        return self._gather_windows_jit(self.online,
+                                        jnp.int32(self.n_added),
+                                        jnp.asarray(starts, jnp.int32))
 
 
 def dataset_sha256_or_die(path, expected):

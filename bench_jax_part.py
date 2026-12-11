@@ -224,6 +224,8 @@ def main():
         'jit_cache_sizes': {'before': caches_before, 'after': caches_after},
         'peak_gpu_bytes': peak,
     }
+    pathlib.Path(args.out).parent.mkdir(parents=True,
+                                        exist_ok=True)
     with open(args.out, 'w') as f:
         json.dump(out, f, indent=2)
     print(f'wrote {args.out}')
