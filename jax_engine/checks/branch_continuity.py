@@ -43,8 +43,10 @@ def main():
     ap.add_argument('--online', type=int, default=2000)
     ap.add_argument('--seeds', default='0,1,2,3,4,5')
     ap.add_argument('--work', default='/workspace/branch_check')
-    ap.add_argument('overrides', nargs='*')
-    args = ap.parse_args()
+    # Dotted config overrides (--general.env_name=...) pass through to the
+    # shared config loader.
+    args, overrides = ap.parse_known_args()
+    args.overrides = overrides
     work = pathlib.Path(args.work)
     if work.exists():
         shutil.rmtree(work)
