@@ -234,6 +234,35 @@ unless stated); the pod rerun comes at stop point 2.
 | RunningScale | 5-95% quantile span (torch.quantile linear interpolation), clamp min 1, EMA tau, isfinite guard, input cast to f32 (agent.py:20-44) | wm.py running_scale_update (same f32 cast) | E3 |
 | novelty reference | nonzero-gather + .item() EMA (agent.py:424-450) | mask-weighted mean, EMA as carried scalar (identical value - path_disagreement is row-wise) | E3 (wm/novelty_ema row) |
 
+### KNOWN ISSUE (ruled 2026-12-11): ring wrap disables online_frac -- fix AFTER the kill test
+
+Daniel's ruling: the kill test keeps everything exactly as the reference
+ran, wrap and silent uniform fallback included (arms control vs
+explore_v1, 6 seeds, 5-of-6 rule, no new arm). The finding is recorded
+here as a known issue; the planned fix -- to be implemented only after
+the kill test -- is to give the WORLD MODEL's window sampling a real 50%
+online share via a separate per-seed online ring, leaving critic/actor
+sampling unchanged.
+
+Upstream check (the official QC repo, github.com/ColinQiyangLi/qc,
+cloned 2026-12-11, default branch): the ring semantics are IDENTICAL to
+this repo's --
+- main.py:30 defaults `buffer_size` to 2,000,000, and main.py:205-206
+  sizes the buffer as
+  `ReplayBuffer.create_from_initial_dataset(..., size=max(FLAGS.buffer_size, train_dataset.size + 1))`;
+- utils/datasets.py:215 starts the write pointer AT the dataset size
+  (`dataset.size = dataset.pointer = get_size(init_dataset)`);
+- utils/datasets.py:225-233 `add_transition` does
+  `self.pointer = (self.pointer + 1) % self.max_size;
+  self.size = max(self.pointer, self.size)` -- so with a >=2M dataset the
+  pointer wraps to 0 after one add, online transitions overwrite the
+  oldest offline slots, `size` never grows, and the first online
+  transition (at the dataset-size slot) is never sampled.
+So sac_chunked/replay.py faithfully mirrors upstream QC. The
+`online_frac` knob is THIS repo's addition (upstream has none); its
+silent fallback to uniform in the wrap regime is the local consequence
+of those upstream semantics.
+
 ### A reference behavior worth knowing (read in code, E7-verified)
 
 When the dataset has at least `chunk.replay_capacity` (2M) rows, the
@@ -303,15 +332,17 @@ about it.
 - B1 env half PASSED: 50 online env steps, seed 3 alone vs inside 6
   seeds -- selected chunks, executed actions and stored transitions
   bitwise identical.
-- B1 update half AS SPECIFIED: FAILS the 1e-6 bound -- max param rel
-  diff 2.3e-4 after 300 updates (2.5e-5 after ONE update). Isolated: the
-  inputs are bitwise identical, the forward losses are bitwise identical
-  across vmap widths, B2 is bitwise, E9 is bitwise; the divergence is
-  XLA compiling different backward/optimizer kernels for a batch-1 vs a
-  batch-6 vmap, whose float32 noise Adam's early steps amplify on
-  near-zero-gradient elements -- the E3 mechanism, intra-JAX. Only the
-  one-step actor and encoder tensors move (gradient tensors differ at
-  ~6e-7 relative). Awaiting Daniel's ruling, like E3.
+- B1 update half: PASSED per Daniel's ruling (2026-12-11, option 1) --
+  the independence evidence is B2 (bitwise no-cross-talk) plus the
+  bitwise-identical forward losses and the bitwise env half; the
+  update-half numbers (max param rel diff 2.32e-4 after 300 updates,
+  2.5e-5 after one) are recorded as the known width-compilation
+  residual: XLA compiles different backward/optimizer kernels for a
+  batch-1 vs a batch-6 vmap, whose float32 noise Adam's early steps
+  amplify on near-zero-gradient elements (the E3 mechanism, intra-JAX;
+  gradient tensors differ at ~6e-7 relative, only the one-step actor and
+  encoder move). Both kill-test arms run at the SAME width, so the
+  residual does not affect the comparison.
 - B2 PASSED: perturbing seed 0's batch leaves seed 1 bitwise unchanged.
 - B3: jit cache sizes pasted with the check output; no growth across
   repeated steps.
