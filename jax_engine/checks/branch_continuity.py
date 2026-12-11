@@ -19,6 +19,7 @@ import pickle
 import shutil
 import subprocess
 import sys
+import time
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 
@@ -43,10 +44,22 @@ def main():
     ap.add_argument('--online', type=int, default=2000)
     ap.add_argument('--seeds', default='0,1,2,3,4,5')
     ap.add_argument('--work', default='/workspace/branch_check')
+    ap.add_argument('--mode', choices=('branch', 'repeat'),
+                    default='branch',
+                    help='branch: load the offline checkpoint and run '
+                         'online only (the Part 6.2 check). repeat: run '
+                         'the SAME continuous command twice in two '
+                         'processes -- if those two differ, the engine is '
+                         'not run-to-run deterministic on this machine '
+                         'and a branch mismatch is nondeterminism, not a '
+                         'checkpoint gap.')
     # Dotted config overrides (--general.env_name=...) pass through to the
     # shared config loader.
     args, overrides = ap.parse_known_args()
     args.overrides = overrides
+    if os.environ.get('XLA_FLAGS'):
+        print(f'XLA_FLAGS={os.environ["XLA_FLAGS"]} (inherited by both '
+              f'runs)')
     work = pathlib.Path(args.work)
     if work.exists():
         shutil.rmtree(work)
@@ -65,14 +78,29 @@ def main():
     env = dict(os.environ)
 
     print('=== continuous run (offline + online in one process)')
+    t0 = time.perf_counter()
     subprocess.run([py, str(REPO / 'train_jax.py'),
                     f'--general.out_dir={work / "continuous"}'] + common,
                    check=True, cwd=REPO, env=env)
-    print('=== branch run (load the offline checkpoint, online only)')
-    subprocess.run([py, str(REPO / 'train_jax.py'),
-                    f'--load={work / "continuous" / "engine_offline.ckpt"}',
-                    f'--general.out_dir={work / "branch"}'] + common,
-                   check=True, cwd=REPO, env=env)
+    t_first = time.perf_counter() - t0
+    print(f'=== continuous run took {t_first:.1f} s')
+    if args.mode == 'branch':
+        print('=== branch run (load the offline checkpoint, online only)')
+        t0 = time.perf_counter()
+        subprocess.run(
+            [py, str(REPO / 'train_jax.py'),
+             f'--load={work / "continuous" / "engine_offline.ckpt"}',
+             f'--general.out_dir={work / "branch"}'] + common,
+            check=True, cwd=REPO, env=env)
+        print(f'=== branch run took {time.perf_counter() - t0:.1f} s')
+    else:
+        print('=== repeat run (the identical continuous command, a second '
+              'process)')
+        t0 = time.perf_counter()
+        subprocess.run([py, str(REPO / 'train_jax.py'),
+                        f'--general.out_dir={work / "branch"}'] + common,
+                       check=True, cwd=REPO, env=env)
+        print(f'=== repeat run took {time.perf_counter() - t0:.1f} s')
 
     seeds = [int(s) for s in args.seeds.split(',')]
     ok = True
@@ -86,11 +114,18 @@ def main():
                             work / 'branch' / 'engine_final.ckpt')
     print(f'final checkpoints bitwise identical: {same_final}')
     ok &= same_final
+    label = 'BRANCH CONTINUITY' if args.mode == 'branch' \
+        else 'RUN-TO-RUN REPEATABILITY'
     if ok:
-        print(f'BRANCH CONTINUITY PASSED: the branch reproduces the '
-              f'continuous run\'s {args.online} online steps exactly')
+        detail = (f'the branch reproduces the continuous run\'s '
+                  f'{args.online} online steps exactly'
+                  if args.mode == 'branch' else
+                  'two processes of the identical command are bitwise '
+                  'identical')
+        print(f'{label} PASSED: {detail}')
         return 0
-    print('BRANCH CONTINUITY FAILED')
+    print(f'{label} FAILED (diff the two engine_final.ckpt files with '
+          f'jax_engine/checks/diff_checkpoints.py)')
     return 1
 
 
