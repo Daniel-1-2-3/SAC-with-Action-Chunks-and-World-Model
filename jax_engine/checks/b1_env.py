@@ -1,10 +1,13 @@
 """ B1, the environment half: 50 online env steps for seed 3 run alone vs
     seed 3 inside a 6-seed batched process -- same keys, same env seeding.
-    Compares, for seed 3: every selected chunk, every executed action,
-    every stored online transition (bitwise), and the episode bookkeeping.
+    Pass conditions (Daniel's ruling, 2026-12-11: on GPU the 1-seed and
+    6-seed compiled kernels differ, so bitwise is the wrong bar):
+      - the SELECTED CANDIDATE INDEX is identical at every decision, and
+      - the max abs diff of actions and stored transitions is below 1e-5;
+    the index match count is printed. (On CPU both runs happen to be
+    bitwise identical; that is reported when it holds.)
     No training updates here (the 300-update half lives in e8_e9_b123.py);
-    selection uses fresh identical parameters, whose forward pass was
-    measured bitwise-equal across vmap widths.
+    selection uses fresh identical parameters.
 
     Needs an OGBench dataset locally; on the sandbox's truncated copy run
     with JAX_ENGINE_ALLOW_UNOFFICIAL_DATA=1 (mechanism check, data content
@@ -46,22 +49,25 @@ def run_seeds(seeds, config, qc_cfg, wm_cfg, sel_cfg, num_dyn):
     obs = envs.reset(seeds=seeds)
     pos = np.full(S, chunk_len)
     chunks = np.zeros((S, chunk_len, action_dim), np.float32)
-    log = {s: {'chunks': [], 'trans': []} for s in seeds}
+    log = {s: {'chunks': [], 'trans': [], 'indices': []} for s in seeds}
     decision = 0
     for _ in range(N_STEPS):
         if (pos >= chunk_len).any():
             keys = jnp.stack([jax.random.fold_in(jax.random.fold_in(
                 jax.random.PRNGKey(3), int(s)), decision) for s in seeds])
             decision += 1
-            _, _, take, _ = select_fn(stacked['qc'], stacked['wm'],
-                                      jnp.asarray(obs), keys,
-                                      stacked['ema'], jnp.ones((S,)), True)
+            idx, _, take, _ = select_fn(stacked['qc'], stacked['wm'],
+                                        jnp.asarray(obs), keys,
+                                        stacked['ema'], jnp.ones((S,)),
+                                        True)
             fresh = np.asarray(take).reshape(S, chunk_len, action_dim)
+            idx = np.asarray(idx)
             for i in range(S):
                 if pos[i] >= chunk_len:
                     chunks[i] = fresh[i]
                     pos[i] = 0
                     log[seeds[i]]['chunks'].append(fresh[i].copy())
+                    log[seeds[i]]['indices'].append(int(idx[i]))
         acts = np.stack([chunks[i, pos[i]] for i in range(S)])
         pos += 1
         outs = envs.step(acts)
@@ -100,25 +106,36 @@ def main():
                     num_dyn)
 
     a, b = alone[3], six[3]
-    ok = len(a['chunks']) == len(b['chunks'])
-    for ca, cb in zip(a['chunks'], b['chunks']):
-        ok &= np.array_equal(ca, cb)
+    n_dec = len(a['chunks'])
+    ok = n_dec == len(b['chunks'])
+    idx_matches = sum(int(x == y) for x, y in
+                      zip(a['indices'], b['indices']))
+    ok &= idx_matches == n_dec
     worst = 0.0
+    bitwise = True
+    for ca, cb in zip(a['chunks'], b['chunks']):
+        worst = max(worst, float(np.abs(np.asarray(ca, np.float64)
+                                        - np.asarray(cb, np.float64)).max()))
+        bitwise &= np.array_equal(ca, cb)
     for ta, tb in zip(a['trans'], b['trans']):
         for xa, xb in zip(ta, tb):
-            xa, xb = np.asarray(xa, np.float64), np.asarray(xb, np.float64)
-            ok_i = np.array_equal(xa, xb)
-            if not ok_i:
-                worst = max(worst, float(np.abs(xa - xb).max()))
-                ok = False
+            xa = np.asarray(xa, np.float64)
+            xb = np.asarray(xb, np.float64)
+            worst = max(worst, float(np.abs(xa - xb).max()))
+            bitwise &= np.array_equal(xa, xb)
+    ok &= worst < 1e-5
     print(f'\nB1 (env half): {N_STEPS} online env steps, seed 3 alone vs '
-          f'inside 6 seeds: {len(a["chunks"])} decisions, '
-          f'{len(a["trans"])} transitions compared')
+          f'inside 6 seeds: {n_dec} decisions, {len(a["trans"])} '
+          f'transitions compared')
+    print(f'  selected candidate index identical: {idx_matches}/{n_dec} '
+          f'decisions (gate: all)')
+    print(f'  max abs diff over actions and stored transitions: '
+          f'{worst:.3e} (gate: < 1e-5)'
+          + (' -- bitwise identical on this machine' if bitwise else ''))
     if ok:
-        print('B1 (env half) PASSED: selected chunks, executed actions and '
-              'stored transitions bitwise identical')
+        print('B1 (env half) PASSED per the 2026-12-11 ruling')
         return 0
-    print(f'B1 (env half) FAILED: worst abs diff {worst:.3e}')
+    print('B1 (env half) FAILED')
     return 1
 
 

@@ -313,9 +313,20 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None):
     start_time = time.time()
     n_updates = 0
 
-    def train_updates(step_index, phase_key):
-        """ One loop step's gradient work: wm every train_every, one QC. """
+    metrics_files = [out_dir / f'seed{s}' / 'metrics.jsonl' for s in seeds]
+    for p in metrics_files:
+        p.parent.mkdir(parents=True, exist_ok=True)
+
+    def train_updates(step_index, phase_key, log_step=None):
+        """ One loop step's gradient work: wm every train_every, one QC.
+            Every log_every steps the per-seed training metrics (critic Q,
+            the losses, the TD-target mean as the world-model value) go to
+            seed<k>/metrics.jsonl -- the written files the Part 5
+            behaviour comparison reads. """
         nonlocal stacked, n_updates
+        on = (log_step is not None
+              and step_index % int(general.log_every) == 0)
+        row = [{} for _ in seeds] if on else None
         t = config.tdmpc
         if step_index % int(t.train_every) == 0:
             wstarts = replay.starts(int(t.batch_size), int(t.horizon), gens,
@@ -324,15 +335,32 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None):
             keys = jnp.stack([jax.random.fold_in(jax.random.fold_in(
                 jax.random.PRNGKey(2), int(s)), phase_key + step_index)
                 for s in seeds])
-            stacked, _ = wm_step(stacked, wb, keys)
+            stacked, wparts = wm_step(stacked, wb, keys)
+            if on:
+                for k in ('loss_total', 'loss_consistency', 'loss_reward',
+                          'loss_value', 'loss_pi', 'td_target_mean'):
+                    vals = np.asarray(wparts[k])
+                    for i in range(S):
+                        row[i][f'wm/{k}'] = float(vals[i])
         cstarts = replay.starts(int(config.chunk.batch_size), chunk_len,
                                 gens)
         cb = replay.gather_chunks(cstarts, qc_cfg['gamma'])
         keys = jnp.stack([jax.random.fold_in(jax.random.fold_in(
             jax.random.PRNGKey(1), int(s)), phase_key + step_index)
             for s in seeds])
-        stacked, _ = qc_step(stacked, cb, keys)
+        stacked, qparts = qc_step(stacked, cb, keys)
         n_updates += 1
+        if on:
+            import json as _json
+            for k in ('critic_loss', 'actor_loss', 'bc_flow_loss',
+                      'distill_loss', 'critic_q', 'critic_target_q'):
+                vals = np.asarray(qparts[k])
+                for i in range(S):
+                    row[i][f'sac/{k}'] = float(vals[i])
+            for i in range(S):
+                row[i]['step'] = int(log_step)
+                with open(metrics_files[i], 'a') as f:
+                    f.write(_json.dumps(row[i]) + '\n')
 
     def decide(states, decision_index, collecting):
         """ Vmapped selection for all seeds. Returns (chunks (S, L, A),
@@ -465,7 +493,7 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None):
     if load_ckpt is not None:
         offline_steps = int(general.num_offline_steps)  # counted, not run
     for i in range(1, offline_steps + 1 if load_ckpt is None else 0):
-        train_updates(i, phase_key=0)
+        train_updates(i, phase_key=0, log_step=i)
         if i % int(general.eval_every) == 0:
             run_eval(i)
         if general.offline_save_every \
@@ -554,7 +582,8 @@ def run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
 
         global_step += 1
         if global_step >= int(general.start_training):
-            train_updates(global_step, phase_key=50_000_000)
+            train_updates(global_step, phase_key=50_000_000,
+                          log_step=offline_steps + global_step)
         if global_step % int(general.eval_every) == 0:
             run_eval(offline_steps + global_step)
         if global_step % int(general.save_every) == 0:

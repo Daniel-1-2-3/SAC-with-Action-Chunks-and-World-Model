@@ -10,7 +10,8 @@ python -m venv "$VENV"
 "$VENV/bin/pip" install -U pip
 "$VENV/bin/pip" install -U "jax[cuda12]"
 "$VENV/bin/pip" install torch --index-url https://download.pytorch.org/whl/cpu
-"$VENV/bin/pip" install gymnasium ogbench mujoco numpy pyyaml wandb
+"$VENV/bin/pip" install gymnasium ogbench mujoco numpy pyyaml wandb \
+    "elements>=3.17.0" ruamel.yaml
 "$VENV/bin/python" - <<'EOF'
 import jax, torch
 print('jax', jax.__version__, jax.devices())
