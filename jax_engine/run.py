@@ -60,16 +60,32 @@ EPISODE_CSV_FIELDS = [
 def _env_worker(conn, general_dict, noise_dict, seed, with_dataset):
     """ Runs in a subprocess: builds the reference env (incl. the noise
         wrapper pass-through) and serves reset/step. Only the dataset
-        worker loads the offline npz; the rest build env_only. """
+        worker loads the offline npz; the rest build env_only.
+
+        The body below is experiment.build_env (sac_chunked/experiment.py
+        :54-70) VERBATIM, inlined so the worker never imports the
+        experiment module: that import pulls torch (~400 MB per process),
+        and a 6-seed run holds 12 env workers during evals. """
     os.environ.setdefault('MUJOCO_GL', 'egl')
     import types
 
-    from sac_chunked import experiment
+    import ogbench
+
+    from helpers.execution_noise import ExecutionNoiseWrapper
+    from helpers.ogbench_methods import OGBenchMethods
     general_dict = dict(general_dict)
     general_dict['seed_from_offline'] = bool(with_dataset)
     general = types.SimpleNamespace(**general_dict)
     noise = types.SimpleNamespace(**noise_dict)
-    env, dataset = experiment.build_env(general, noise, seed)
+    dataset_folder = general.dataset_path or None
+    if general.seed_from_offline:
+        env, dataset, _ = OGBenchMethods.load_ogbench(
+            general.env_name, dataset_folder=dataset_folder)
+    else:
+        env = ogbench.make_env_and_datasets(general.env_name, env_only=True)
+        dataset = None
+    env = ExecutionNoiseWrapper(env, noise.execution_sigma,
+                                seed + noise.seed_offset)
     env.action_space.seed(seed)
     if with_dataset:
         conn.send({k: np.asarray(v) for k, v in dataset.items()}
@@ -361,6 +377,9 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None):
                 row[i]['step'] = int(log_step)
                 with open(metrics_files[i], 'a') as f:
                     f.write(_json.dumps(row[i]) + '\n')
+            wlog({f'seed{int(seeds[i])}/{k}': v
+                  for i in range(S) for k, v in row[i].items()
+                  if k != 'step'}, log_step)
 
     def decide(states, decision_index, collecting):
         """ Vmapped selection for all seeds. Returns (chunks (S, L, A),
@@ -384,7 +403,16 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None):
         lens = np.zeros((S, n_ep))
         cohs = np.zeros((S, n_ep))
         for ep in range(n_ep):
-            obs = eval_envs.reset()
+            if os.environ.get('JAX_ENGINE_SEED_EVAL_RESETS'):
+                # Check-only determinism hook (mirror_invariance): the
+                # reference evaluates on UNSEEDED resets, so real runs keep
+                # that; with this env var each eval episode's reset seed is
+                # a fixed function of (seed, eval step, episode).
+                obs = eval_envs.reset(
+                    seeds=[int(s) * 100003 + step * 101 + ep
+                           for s in seeds])
+            else:
+                obs = eval_envs.reset()
             alive = np.ones(S, bool)
             ep_ret = np.zeros(S)
             ep_suc = np.zeros(S, bool)
@@ -436,6 +464,16 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None):
                 success_rate=round(float(succ[i].mean()), 4),
                 coherence=round(float(cohs[i].mean()), 6),
                 mean_episode_len=round(float(lens[i].mean()), 1))
+        mirror = {}
+        for i in range(S):
+            p = f'seed{int(seeds[i])}/eval'
+            mirror[f'{p}/success_rate'] = float(succ[i].mean())
+            mirror[f'{p}/mean_return'] = float(rets[i].mean())
+            mirror[f'{p}/coherence'] = float(cohs[i].mean())
+            mirror[f'{p}/mean_episode_len'] = float(lens[i].mean())
+        mirror['eval/mean_success'] = float(succ.mean())
+        mirror['eval/mean_return'] = float(rets.mean())
+        wlog(mirror, step)
         print(f'step {step:7d} | per-seed success '
               f'{[round(float(s_.mean()), 2) for s_ in succ]} | '
               f'{time.time() - start_time:.0f}s', flush=True)
@@ -446,6 +484,25 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None):
         wandb.init(project=general.wandb_project, mode=general.wandb_mode,
                    name=(general.run_name or None) and
                    f'{general.run_name}_{arm_name}')
+        # The mirror plots everything against the logged env_step value, so
+        # interleaved episode/eval/training logs never violate wandb's
+        # monotonic internal step.
+        wandb.define_metric('env_step')
+        wandb.define_metric('*', step_metric='env_step')
+
+    def wlog(d, env_step):
+        """ wandb mirror: LOG-ONLY. Host-side floats that were already
+            computed for the local files; no device ops, no RNG, and a
+            mirror failure must never kill a 30-hour run. """
+        if not use_wandb:
+            return
+        try:
+            import wandb
+            row = {k: float(v) for k, v in d.items()}
+            row['env_step'] = int(env_step)
+            wandb.log(row)
+        except Exception as e:   # noqa: BLE001 - log-only by contract
+            print(f'wandb mirror log failed (ignored): {e}', flush=True)
 
     def save(tag):
         extra = {'arm': arm_name, 'seeds': list(map(int, seeds)),
@@ -512,14 +569,17 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None):
     run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
                qc_step, wm_step, select_fn, bandits, gens, eval_csvs,
                ep_csvs, decide, run_eval, save, train_updates,
-               offline_steps, chunk_len, action_dim)
+               offline_steps, chunk_len, action_dim, wlog)
     envs.close()
+    if use_wandb:
+        import wandb
+        wandb.finish()
 
 
 def run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
                qc_step, wm_step, select_fn, bandits, gens, eval_csvs,
                ep_csvs, decide, run_eval, save, train_updates,
-               offline_steps, chunk_len, action_dim):
+               offline_steps, chunk_len, action_dim, wlog):
     general = config.general
     S = len(seeds)
     obs = envs.reset(seeds=seeds)
@@ -573,6 +633,15 @@ def run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
                     frac_bonus_changed_pick=round(
                         float(ep_bonus_changed[i]
                               / max(ep_decisions[i], 1)), 4))
+                p = f'seed{int(seeds[i])}/episode'
+                wlog({f'{p}/return': float(ep_ret[i]),
+                      f'{p}/success_ever': float(ep_suc[i]),
+                      f'{p}/beta_active': bandits[i].gate,
+                      f'{p}/mean_bonus': float(
+                          ep_bonus_sum[i] / max(ep_decisions[i], 1)),
+                      f'{p}/frac_bonus_changed_pick': float(
+                          ep_bonus_changed[i] / max(ep_decisions[i], 1))},
+                     offline_steps + global_step + 1)
                 ep_ret[i] = 0.0
                 ep_suc[i] = False
                 ep_bonus_changed[i] = 0.0
