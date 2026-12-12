@@ -22,7 +22,7 @@ import sys
 
 
 def main(argv):
-    arm, seeds, load = 'control', [0, 1, 2, 3, 4, 5], None
+    arm, seeds, load, resume = 'control', [0, 1, 2, 3, 4, 5], None, False
     rest = []
     for a in argv:
         if a.startswith('--arm='):
@@ -31,6 +31,8 @@ def main(argv):
             seeds = [int(x) for x in a.split('=', 1)[1].split(',')]
         elif a.startswith('--load='):
             load = a.split('=', 1)[1]
+        elif a == '--resume-offline':
+            resume = True
         else:
             rest.append(a)
 
@@ -47,8 +49,10 @@ def main(argv):
     config = experiment.load_config(folder, rest)
     out_dir = pathlib.Path(config.general.out_dir)
     print(f'ARM {arm} | seeds {seeds} | out {out_dir}'
-          + (f' | branch from {load}' if load else ''))
-    jrun.run(config, arm, seeds, out_dir, load_ckpt=load)
+          + (f' | {"resume" if resume else "branch"} from {load}'
+             if load else ''))
+    jrun.run(config, arm, seeds, out_dir, load_ckpt=load,
+             resume_offline=resume)
     return 0
 
 

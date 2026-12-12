@@ -54,6 +54,51 @@ EPISODE_CSV_FIELDS = [
     'mean_bonus', 'frac_bonus_changed_pick',
 ]
 
+# ------------------------------------------------------------ RNG keys
+# jax.random.fold_in takes uint32 data: any value above 2**32 - 1 raises
+# OverflowError (the step-500k eval crash of 2026-12-12: the old eval index
+# 7_000_000 + step*10_000 + ... exceeded 2**32 from step ~429,497). Every
+# derivation goes through _folded_key, which folds each component
+# SEPARATELY (never a composite that grows with step*anything) and checks
+# the bound loudly. The training and collection derivations are bit-for-bit
+# the pre-crash ones, so a resumed run continues on identical keys.
+
+_UINT32_MAX = 2**32 - 1
+
+
+def _folded_key(base, values):
+    key = jax.random.PRNGKey(base)
+    for v in values:
+        v = int(v)
+        if not 0 <= v <= _UINT32_MAX:
+            raise ValueError(
+                f'fold_in component {v} outside [0, 2**32-1]; key base '
+                f'{base}, components {tuple(int(x) for x in values)}')
+        key = jax.random.fold_in(key, v)
+    return key
+
+
+def train_step_key(base, seed, phase_plus_step):
+    """ The qc (base 1) / wm (base 2) update keys: fold(seed) then
+        fold(phase_key + step). Max value in the kill test:
+        50,000,000 + 500,000 online, or 1,000,000 offline -- safe. """
+    return _folded_key(base, (seed, phase_plus_step))
+
+
+def collect_decision_key(seed, decision_index):
+    """ Online collection decisions (base 3): the per-run decision counter,
+        at most one per online step (<= 500,000). """
+    return _folded_key(3, (seed, decision_index))
+
+
+def eval_decision_key(seed, step, ep, dcount):
+    """ Eval decisions: base 7 (its own stream, so no overlap with the
+        collection counter is possible), folding step, episode and
+        within-episode decision SEPARATELY -- each stays far below 2**32
+        (step <= 1.5M, ep < eval_episodes, dcount <= episode length /
+        chunk_len). Replaces the overflowing composite index. """
+    return _folded_key(7, (seed, step, ep, dcount))
+
 
 # ----------------------------------------------------------- env subprocess
 
@@ -256,13 +301,17 @@ def hash_gate(general):
     return hashes
 
 
-def run(config, arm_name, seeds, out_dir, load_ckpt=None):
+def run(config, arm_name, seeds, out_dir, load_ckpt=None,
+        resume_offline=False):
     """ arm_name: 'control' (beta 0) or 'explore_v1' (the recovered Sep 15
         bonus). seeds: the list of seed numbers batched in this process.
         load_ckpt: an OFFLINE checkpoint to branch from -- restores every
         seed's parameters, optimizer states, scale, novelty EMA, replay
         generators and bandit state, skips the offline phase, and runs the
-        online phase (the kill test's branch mode). """
+        online phase (the kill test's branch mode). With resume_offline the
+        offline PHASE continues instead, from update n_updates+1 to
+        num_offline_steps -- same step indices, same keys, same generator
+        draws as an uninterrupted run (the crash-recovery mode). """
     assert arm_name in ('control', 'explore_v1'), arm_name
     general = config.general
     out_dir = pathlib.Path(out_dir)
@@ -348,9 +397,9 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None):
             wstarts = replay.starts(int(t.batch_size), int(t.horizon), gens,
                                     online_frac=float(t.online_frac))
             wb = replay.gather_windows(wstarts)
-            keys = jnp.stack([jax.random.fold_in(jax.random.fold_in(
-                jax.random.PRNGKey(2), int(s)), phase_key + step_index)
-                for s in seeds])
+            keys = jnp.stack([train_step_key(2, int(s),
+                                             phase_key + step_index)
+                              for s in seeds])
             stacked, wparts = wm_step(stacked, wb, keys)
             if on:
                 for k in ('loss_total', 'loss_consistency', 'loss_reward',
@@ -361,9 +410,9 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None):
         cstarts = replay.starts(int(config.chunk.batch_size), chunk_len,
                                 gens)
         cb = replay.gather_chunks(cstarts, qc_cfg['gamma'])
-        keys = jnp.stack([jax.random.fold_in(jax.random.fold_in(
-            jax.random.PRNGKey(1), int(s)), phase_key + step_index)
-            for s in seeds])
+        keys = jnp.stack([train_step_key(1, int(s),
+                                         phase_key + step_index)
+                          for s in seeds])
         stacked, qparts = qc_step(stacked, cb, keys)
         n_updates += 1
         if on:
@@ -381,12 +430,10 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None):
                   for i in range(S) for k, v in row[i].items()
                   if k != 'step'}, log_step)
 
-    def decide(states, decision_index, collecting):
-        """ Vmapped selection for all seeds. Returns (chunks (S, L, A),
-            pick_changed (S,), mean_bonus (S,)). """
-        keys = jnp.stack([jax.random.fold_in(jax.random.fold_in(
-            jax.random.PRNGKey(3), int(s)), decision_index)
-            for s in seeds])
+    def decide(states, keys, collecting):
+        """ Vmapped selection for all seeds; `keys` prebuilt per seed by
+            collect_decision_key / eval_decision_key. Returns
+            (chunks (S, L, A), pick_changed (S,), mean_bonus (S,)). """
         emas = stacked['ema']
         gs = jnp.asarray([b.gate for b in bandits], jnp.float32)
         idx, crit_idx, take, bonus_mean = select_fn(
@@ -431,9 +478,10 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None):
                         eef[i].append(
                             obs[i][eef_slice[0]:eef_slice[1]].copy())
                 if pos >= chunk_len:
-                    chunks, _, _ = decide(
-                        obs, 7_000_000 + step * 10_000 + ep * 400 + dcount,
-                        collecting=False)
+                    keys = jnp.stack([eval_decision_key(int(s), step, ep,
+                                                        dcount)
+                                      for s in seeds])
+                    chunks, _, _ = decide(obs, keys, collecting=False)
                     pos = 0
                     dcount += 1
                 acts = chunks[:, pos]
@@ -552,16 +600,25 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None):
 
     # ------------------------------------------------------------ offline
     offline_steps = int(general.num_offline_steps)
-    if load_ckpt is not None:
-        offline_steps = int(general.num_offline_steps)  # counted, not run
-    for i in range(1, offline_steps + 1 if load_ckpt is None else 0):
+    if resume_offline:
+        assert load_ckpt is not None, 'resume_offline needs --load'
+        assert n_updates < offline_steps, \
+            (f'checkpoint already at {n_updates} updates >= '
+             f'{offline_steps} offline steps')
+        start_i = n_updates + 1
+        print(f'resuming the offline phase at step {start_i}')
+    else:
+        start_i = 1
+    for i in range(start_i,
+                   offline_steps + 1
+                   if (load_ckpt is None or resume_offline) else 0):
         train_updates(i, phase_key=0, log_step=i)
         if i % int(general.eval_every) == 0:
             run_eval(i)
         if general.offline_save_every \
                 and i % int(general.offline_save_every) == 0:
             save('latest')
-    if offline_steps > 0 and load_ckpt is None:
+    if offline_steps > 0 and (load_ckpt is None or resume_offline):
         save('offline')
         print(f'Offline phase done: {n_updates} update steps')
 
@@ -597,7 +654,10 @@ def run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
     decision_counter = 0
     while global_step < int(general.num_online_steps):
         if (pos >= chunk_len).any():
-            fresh, changed, bonus_mean = decide(obs, decision_counter,
+            keys = jnp.stack([collect_decision_key(int(s),
+                                                   decision_counter)
+                              for s in seeds])
+            fresh, changed, bonus_mean = decide(obs, keys,
                                                 collecting=True)
             decision_counter += 1
             for i in range(S):
