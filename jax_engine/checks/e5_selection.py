@@ -144,7 +144,7 @@ def main():
                                           (N_CAND, hz.OBS_DIM))
                 _, j_cqs, j_cs = js.score_candidates(qc_p, jnp.asarray(state),
                                                      noise)
-                _, j_bonus, j_nu = js.explore_bonus(
+                _, j_bonus, j_nu, _ = js.explore_bonus(
                     wm_p, feat_j, j_cands, j_cqs, j_cs, ema, 1.0, beta, 1.0,
                     hz.CHUNK_LEN, hz.ACTION_DIM)
                 scale = max(float(t_bonus.abs().max()), 1e-10)

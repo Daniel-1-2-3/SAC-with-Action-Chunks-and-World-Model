@@ -155,9 +155,13 @@ def make_select_fn(qc_cfg, sel_cfg):
         emas (S,), gates (S,); returns per seed (selected index, the
         critic-only index, the selected chunk, the mean bonus). The
         critic-only index is the attribution counterfactual: the pick
-        changed exactly when they differ. """
+        changed exactly when they differ. The fifth output is a dict of
+        per-decision diagnostics (sigma_q always; the novelty fields are
+        NaN on the no-bonus path) -- log-only, nothing feeds back. """
     n = sel_cfg['n_candidates']
     chunk_dim = qc_cfg['action_dim'] * qc_cfg['chunk_len']
+    AUX_KEYS = ('sigma_q', 'd_mean', 'ratio_mean', 'nu_mean', 'nu_max',
+                'nu_frac_active', 'nu_frac_saturated')
 
     def one(qc_params, wm_params, state, key, ema, g, collecting):
         cand_noise = jax.random.normal(key, (n, chunk_dim))
@@ -167,7 +171,7 @@ def make_select_fn(qc_cfg, sel_cfg):
         if sel_cfg['beta'] > 0.0 and collecting:
             feat_n = jnp.broadcast_to(state.reshape(1, -1),
                                       (n, state.shape[-1]))
-            score, bonus, _ = js.explore_bonus(
+            score, bonus, _, aux = js.explore_bonus(
                 wm_params, feat_n, cands, qs, critic_score, ema, g,
                 sel_cfg['beta'], sel_cfg['nu_cap'], qc_cfg['chunk_len'],
                 qc_cfg['action_dim'])
@@ -176,7 +180,13 @@ def make_select_fn(qc_cfg, sel_cfg):
         else:
             idx = crit_idx
             bonus_mean = jnp.zeros(())
-        return idx, crit_idx, cands[idx], bonus_mean
+            aux = {k: (critic_score.std() if k == 'sigma_q'
+                       else jnp.full((), jnp.nan)) for k in AUX_KEYS}
+        # The ema THIS decision actually consumed (the log must not read
+        # it from anywhere else: run_online's `stacked` binding goes stale
+        # after the first update; decide()'s closure does not).
+        aux['d_ref'] = ema
+        return idx, crit_idx, cands[idx], bonus_mean, aux
 
     return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, 0, 0, None)),
                    static_argnums=6)

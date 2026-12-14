@@ -47,7 +47,9 @@ def explore_bonus(wm_params, feat_n, cands, qs, critic_score, novelty_ema,
             sigma_Q = population std of the n critic scores
 
         d_i is path_disagreement over the candidate's own actions from the
-        encoded real state (:438-444). Returns (score, bonus, nu). """
+        encoded real state (:438-444). Returns (score, bonus, nu, aux);
+        aux carries per-decision diagnostics (log-only, nothing reads it
+        back into scoring). """
     n = cands.shape[0]
     acts = cands.reshape(n, chunk_len, action_dim)
     z = jn.encode(wm_params, feat_n)
@@ -56,7 +58,12 @@ def explore_bonus(wm_params, feat_n, cands, qs, critic_score, novelty_ema,
     nu = jnp.clip(ratio - 1.0, 0.0, nu_cap)
     sigma_q = critic_score.std()
     bonus = beta * g * sigma_q * nu
-    return critic_score + bonus, bonus, nu
+    aux = {'sigma_q': sigma_q, 'd_mean': d.mean(),
+           'ratio_mean': ratio.mean(), 'nu_mean': nu.mean(),
+           'nu_max': nu.max(),
+           'nu_frac_active': (nu > 0.0).mean(),
+           'nu_frac_saturated': (nu >= nu_cap).mean()}
+    return critic_score + bonus, bonus, nu, aux
 
 
 def select_index(params, wm_params, feat, cand_noise, novelty_ema, g, cfg,
@@ -71,7 +78,7 @@ def select_index(params, wm_params, feat, cand_noise, novelty_ema, g, cfg,
     if cfg['beta'] > 0.0 and collecting:
         n = cands.shape[0]
         feat_n = jnp.broadcast_to(feat.reshape(1, -1), (n, feat.shape[-1]))
-        score, _, _ = explore_bonus(wm_params, feat_n, cands, qs,
+        score, _, _, _ = explore_bonus(wm_params, feat_n, cands, qs,
                                     critic_score, novelty_ema, g,
                                     cfg['beta'], cfg['nu_cap'],
                                     cfg['chunk_len'], cfg['action_dim'])

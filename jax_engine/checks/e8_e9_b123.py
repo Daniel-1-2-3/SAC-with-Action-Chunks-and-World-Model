@@ -134,9 +134,9 @@ def main():
         keys = step_keys(3, SEEDS, i)
         emas = jnp.full((N_SEEDS,), 0.01)
         gs = jnp.ones((N_SEEDS,))
-        ic, icr, cc, _ = sel_control(stacked['qc'], stacked['wm'], states,
+        ic, icr, cc, _, _ = sel_control(stacked['qc'], stacked['wm'], states,
                                      keys, emas, gs, True)
-        ie, _ier, ce, _ = sel_explore0(stacked['qc'], stacked['wm'], states,
+        ie, _ier, ce, _, _ = sel_explore0(stacked['qc'], stacked['wm'], states,
                                       keys, emas, gs, True)
         for s in range(N_SEEDS):
             _, _, cs = js.score_candidates(

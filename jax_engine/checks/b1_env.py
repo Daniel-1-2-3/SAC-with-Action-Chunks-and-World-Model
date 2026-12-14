@@ -56,7 +56,7 @@ def run_seeds(seeds, config, qc_cfg, wm_cfg, sel_cfg, num_dyn):
             keys = jnp.stack([jax.random.fold_in(jax.random.fold_in(
                 jax.random.PRNGKey(3), int(s)), decision) for s in seeds])
             decision += 1
-            idx, _, take, _ = select_fn(stacked['qc'], stacked['wm'],
+            idx, _, take, _, _ = select_fn(stacked['qc'], stacked['wm'],
                                         jnp.asarray(obs), keys,
                                         stacked['ema'], jnp.ones((S,)),
                                         True)

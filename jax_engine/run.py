@@ -433,14 +433,20 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
     def decide(states, keys, collecting):
         """ Vmapped selection for all seeds; `keys` prebuilt per seed by
             collect_decision_key / eval_decision_key. Returns
-            (chunks (S, L, A), pick_changed (S,), mean_bonus (S,)). """
+            (chunks (S, L, A), pick_changed (S,), mean_bonus (S,), aux);
+            aux is the selection diagnostics dict (per-seed arrays),
+            consumed only by the optional decision log. """
         emas = stacked['ema']
         gs = jnp.asarray([b.gate for b in bandits], jnp.float32)
-        idx, crit_idx, take, bonus_mean = select_fn(
+        idx, crit_idx, take, bonus_mean, aux = select_fn(
             stacked['qc'], stacked['wm'], jnp.asarray(states), keys, emas,
             gs, collecting)
         chunks = np.asarray(take).reshape(S, chunk_len, action_dim)
-        return chunks, np.asarray(idx != crit_idx), np.asarray(bonus_mean)
+        aux = {k: np.asarray(v) for k, v in aux.items()}
+        aux['idx'] = np.asarray(idx)
+        aux['crit_idx'] = np.asarray(crit_idx)
+        return (chunks, np.asarray(idx != crit_idx),
+                np.asarray(bonus_mean), aux)
 
     def run_eval(step):
         eval_envs = ParallelEnvs(general, config.noise, seeds)
@@ -481,7 +487,7 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
                     keys = jnp.stack([eval_decision_key(int(s), step, ep,
                                                         dcount)
                                       for s in seeds])
-                    chunks, _, _ = decide(obs, keys, collecting=False)
+                    chunks, _, _, _ = decide(obs, keys, collecting=False)
                     pos = 0
                     dcount += 1
                 acts = chunks[:, pos]
@@ -650,6 +656,25 @@ def run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
     for b in bandits:
         b.begin_episode()
 
+    # Optional per-decision log (JAX_ENGINE_DECISION_LOG=1): one CSV per
+    # seed under <out_dir>/seed<k>/decision_log.csv, one row per APPLIED
+    # collection decision. Log-only: nothing reads it back, and with the
+    # env var unset no file is touched.
+    dlog_files = None
+    if os.environ.get('JAX_ENGINE_DECISION_LOG') == '1':
+        dlog_fields = ['step', 'decision', 'idx', 'crit_idx',
+                       'pick_changed', 'bonus_mean', 'sigma_q', 'd_mean',
+                       'd_ref', 'ratio_mean', 'nu_mean', 'nu_max',
+                       'nu_frac_active', 'nu_frac_saturated', 'bandit_arm']
+        dlog_files = [pathlib.Path(out_dir)
+                      / f'seed{int(s)}' / 'decision_log.csv'
+                      for s in seeds]
+        for p in dlog_files:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            if not p.exists():
+                with open(p, 'w') as f:
+                    f.write(','.join(dlog_fields) + '\n')
+
     global_step = 0
     decision_counter = 0
     while global_step < int(general.num_online_steps):
@@ -657,8 +682,8 @@ def run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
             keys = jnp.stack([collect_decision_key(int(s),
                                                    decision_counter)
                               for s in seeds])
-            fresh, changed, bonus_mean = decide(obs, keys,
-                                                collecting=True)
+            fresh, changed, bonus_mean, aux = decide(obs, keys,
+                                                     collecting=True)
             decision_counter += 1
             for i in range(S):
                 if pos[i] >= chunk_len:
@@ -667,6 +692,23 @@ def run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
                     ep_bonus_changed[i] += float(changed[i])
                     ep_bonus_sum[i] += float(bonus_mean[i])
                     ep_decisions[i] += 1
+                    if dlog_files is not None:
+                        with open(dlog_files[i], 'a') as f:
+                            f.write(','.join(str(x) for x in (
+                                global_step, decision_counter - 1,
+                                int(aux['idx'][i]),
+                                int(aux['crit_idx'][i]),
+                                int(aux['idx'][i] != aux['crit_idx'][i]),
+                                float(bonus_mean[i]),
+                                float(aux['sigma_q'][i]),
+                                float(aux['d_mean'][i]),
+                                float(aux['d_ref'][i]),
+                                float(aux['ratio_mean'][i]),
+                                float(aux['nu_mean'][i]),
+                                float(aux['nu_max'][i]),
+                                float(aux['nu_frac_active'][i]),
+                                float(aux['nu_frac_saturated'][i]),
+                                int(bandits[i].gate))) + '\n')
         acts = np.stack([chunks[i, pos[i]] for i in range(S)])
         pos += 1
         outs = envs.step(acts)
