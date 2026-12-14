@@ -5,10 +5,10 @@
     Two capacity regimes, both exercised:
       wrap:   dataset >= capacity_cfg, so capacity = dataset + 1
               (experiment.py:237), online writes overwrite offline slots
-              from 0 and online_frac falls back to uniform (the regime of
-              the real 3M dataset);
-      roomy:  capacity_cfg > dataset + online, online region active,
-              online_frac draws from it.
+              from 0 (the regime of the real 3M dataset);
+      roomy:  capacity_cfg > dataset + online, no wrap.
+    Start draws are uniform over [0, size - span] in both engines (the
+    online_frac balanced-sampling option was removed 2026-12-14).
 
     Compared bitwise (np.array_equal): sample_chunks' seven outputs and
     sample_model_windows' six, on fixed start arrays covering offline,
@@ -50,17 +50,15 @@ def synthetic_dataset(rng, n):
             'masks': (~term).astype(np.float32)}
 
 
-def build_pair(rng, capacity_cfg, online_frac):
+def build_pair(rng, capacity_cfg):
     ds = synthetic_dataset(rng, N_OFF)
     capacity = max(capacity_cfg, N_OFF + 1)
-    ref = ChunkTransitionReplay(OBS, ACT, H, capacity=capacity,
-                                online_frac=online_frac)
+    ref = ChunkTransitionReplay(OBS, ACT, H, capacity=capacity)
     ref.seed_from_offline(ds)
     off = jr.prepare_offline(ds)
     port = jr.SeedBatchedReplay(off, num_seeds=2, chunk_len=H,
                                 capacity_cfg=capacity_cfg,
-                                online_capacity=N_ONLINE + 8,
-                                chunk_online_frac=online_frac)
+                                online_capacity=N_ONLINE + 8)
     assert port.capacity == capacity
 
     # identical online stream for seed 0 and the reference; a DIFFERENT
@@ -97,8 +95,7 @@ def compare_batches(name, ref, port, starts0, rows):
         if not same:
             rows.append(f'  {name} chunks.{k}: max |diff| '
                         f'{np.abs(a - b).max():.3e}')
-    tw = ref.sample_model_windows(B, H, 'cpu', _FixedRng(starts0),
-                                  online_frac=0.0)
+    tw = ref.sample_model_windows(B, H, 'cpu', _FixedRng(starts0))
     jw = port.gather_windows(starts)
     for k in ('obs', 'next_obs', 'action', 'reward', 'mask', 'valid'):
         a = tw[k].numpy()
@@ -130,9 +127,9 @@ def main():
     rows = []
     ok = True
 
-    for name, cap_cfg, frac in (('wrap', 400, 0.5), ('roomy', 5000, 0.5)):
+    for name, cap_cfg in (('wrap', 400), ('roomy', 5000)):
         rng = np.random.default_rng(3)
-        ref, port = build_pair(rng, cap_cfg, online_frac=0.0)
+        ref, port = build_pair(rng, cap_cfg)
         hi = ref.size - H + 1   # the reference's valid start range
         srng = np.random.default_rng(99)
         # starts spanning offline, online and the write head
@@ -160,16 +157,12 @@ def main():
 
         # the host-side start DRAWS: identical generators, identical draws
         g1, g2 = np.random.default_rng(7), np.random.default_rng(7)
-        ref_starts = ref._starts(B, H, g1, online_frac=frac)
-        port_starts = port.starts(B, H, [g2, np.random.default_rng(8)],
-                                  online_frac=frac)
+        ref_starts = ref._starts(B, H, g1)
+        port_starts = port.starts(B, H, [g2, np.random.default_rng(8)])
         draws_ok = np.array_equal(ref_starts, port_starts[0])
         ok &= draws_ok
-        online_share = float((ref_starts >= N_OFF).mean())
         print(f'{name}: capacity {ref.capacity}, size {ref.size}, idx '
-              f'{ref.idx}; start draws identical: {draws_ok}; share of '
-              f'draws in the online region at online_frac {frac}: '
-              f'{online_share:.3f}')
+              f'{ref.idx}; start draws identical (uniform): {draws_ok}')
 
     for r in rows:
         print(r)

@@ -50,8 +50,7 @@ def main():
     typical = memory.typical_distance
 
     span = a.depth * chunk_len
-    w = replay.sample_model_windows(a.windows, span, device, rng,
-                                    online_frac=0.0)
+    w = replay.sample_model_windows(a.windows, span, device, rng)
     keep = (w['valid'][:, :, 0].min(dim=1).values > 0.5)
     obs, next_obs, act = w['obs'][keep], w['next_obs'][keep], w['action'][keep]
     print(f'{int(keep.sum())} windows fully inside one episode | '

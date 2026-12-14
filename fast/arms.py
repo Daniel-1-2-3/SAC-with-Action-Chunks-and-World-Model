@@ -195,7 +195,7 @@ def fast_model_report(model, agent, replay, chunk_len, depth, gamma,
     span = chunk_len * depth
     half = max(num_windows // 2, 3)
     w_hit = replay.sample_reward_windows(half, span)
-    w_uni = replay.sample_model_windows(half, span, online_frac=0.0)
+    w_uni = replay.sample_model_windows(half, span)
     if w_uni is None:
         return {}
     w = w_uni if w_hit is None else \
@@ -351,13 +351,13 @@ class FastTreeExploreArm(FastCombinedArm):
         if self.model_step is None:
             self.model_step = FastModelStep(
                 self.model, self.proposer, self.agent, replay, t.batch_size,
-                t.online_frac, compile_mode=self.config.engine.compile_mode)
+                compile_mode=self.config.engine.compile_mode)
         metrics = self.model_step()
         if metrics is None:
             return {}
         self._model_updates += 1
         if self._model_updates % int(self.config.tree.ref_every) == 1:
-            ref = self.selector.update_trust_reference(replay, t.online_frac)
+            ref = self.selector.update_trust_reference(replay)
             if ref:
                 self._last_ref_metrics = ref
         if not metrics_on:

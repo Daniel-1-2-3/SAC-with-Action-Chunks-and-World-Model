@@ -341,8 +341,7 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
         + 8
     replay = jr.SeedBatchedReplay(
         offline, S, chunk_len, capacity_cfg=int(config.chunk.replay_capacity),
-        online_capacity=online_cap,
-        chunk_online_frac=float(config.chunk.online_frac))
+        online_capacity=online_cap)
     print(f'Seeded replay with {replay.offline_size} offline transitions | '
           f'capacity {replay.capacity} | seeds {list(seeds)}')
 
@@ -394,8 +393,8 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
         row = [{} for _ in seeds] if on else None
         t = config.tdmpc
         if step_index % int(t.train_every) == 0:
-            wstarts = replay.starts(int(t.batch_size), int(t.horizon), gens,
-                                    online_frac=float(t.online_frac))
+            wstarts = replay.starts(int(t.batch_size), int(t.horizon),
+                                    gens)
             wb = replay.gather_windows(wstarts)
             keys = jnp.stack([train_step_key(2, int(s),
                                              phase_key + step_index)

@@ -73,8 +73,7 @@ def main():
                    len(dataset['observations']) + 1)
     replay = ChunkTransitionReplay(obs_dim, action_dim,
                                    config.chunk.chunk_len,
-                                   capacity=capacity,
-                                   online_frac=config.chunk.online_frac)
+                                   capacity=capacity)
     replay.seed_from_offline(dataset)
     arm = WMExploreArm(config, obs_dim, action_dim, device, rng)
     chunk_len = config.chunk.chunk_len

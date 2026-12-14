@@ -624,13 +624,12 @@ class FastModelStep:
         fast/step.py. Randomness is drawn outside and passed in. """
 
     def __init__(self, model, proposer, policy, replay, batch_size,
-                 online_frac, compile_mode='default'):
+                 compile_mode='default'):
         self.model = model
         self.proposer = proposer
         self.policy = policy
         self.replay = replay
         self.batch_size = int(batch_size)
-        self.online_frac = online_frac
         ladder = CUDA_LADDER if model.device.type == 'cuda' else CPU_LADDER
         if compile_mode in ladder:
             ladder = ladder[ladder.index(compile_mode):]
@@ -650,8 +649,7 @@ class FastModelStep:
     def _raw_step(self, starts, eps_td, idx_td, drop_value, eps_pi, idx_pi,
                   drop_pi, proposer_noise):
         windows = self.replay.sample_model_windows(
-            self.batch_size, self.model.horizon, online_frac=self.online_frac,
-            starts=starts)
+            self.batch_size, self.model.horizon, starts=starts)
         metrics = self.model.update(windows, eps_td, idx_td, drop_value,
                                     eps_pi, idx_pi, drop_pi)
         # Proposer distillation on the windows' first states, after the
@@ -666,8 +664,7 @@ class FastModelStep:
         return metrics
 
     def draw_randomness(self):
-        starts = self.replay._starts(self.batch_size, self.model.horizon,
-                                     online_frac=self.online_frac)
+        starts = self.replay._starts(self.batch_size, self.model.horizon)
         randomness = self.model.draw_update_randomness(self.batch_size)
         proposer_noise = self.policy.noise(self.batch_size)
         return (starts, *randomness, proposer_noise)
@@ -918,14 +915,14 @@ class FastTreeSelector(FastSelector):
     # ----------------------------------------------------- trust reference
 
     @torch.no_grad()
-    def update_trust_reference(self, replay, online_frac):
+    def update_trust_reference(self, replay):
         """ The old per-depth disagreement reference, per seed: measured on
             real action sequences, running average at tree.ref_rate, updated
             only for seeds with at least 32 fully-valid windows. Returns
             per-seed metric arrays (NaN where a seed was not measured). """
         depth = int(self.tree.depth)
         span = depth * self.chunk_len
-        w = replay.sample_model_windows(256, span, online_frac=online_frac)
+        w = replay.sample_model_windows(256, span)
         if w is None:
             return {}
         valid = (w['valid'][:, :, :, 0].min(dim=2).values > 0.5).float()

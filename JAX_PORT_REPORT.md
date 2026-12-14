@@ -236,6 +236,21 @@ unless stated); the pod rerun comes at stop point 2.
 
 ### KNOWN ISSUE (ruled 2026-12-11): ring wrap disables online_frac -- fix AFTER the kill test
 
+**UPDATE (ruled 2026-12-14): superseded -- the online_frac option was
+REMOVED instead of fixed.** Daniel ruled that uniform sampling over the
+buffer (the official QC rule) is the intended behaviour: the
+`chunk.online_frac` / `tdmpc.online_frac` keys, the balanced-sampling
+branch of the start-index draw and the `replay/online_batch_frac` logging
+were removed from the JAX engine, the sac_chunked reference path and the
+fast engine. The capacity rule and ring-wrap behaviour are unchanged. For
+the kill-test geometry (3M dataset, capacity = dataset + 1) this is a
+proven no-op: `jax_engine/checks/uniform_sampling_removal.py` shows the
+old and new draws bitwise identical with identical generators wherever
+the online region is empty, and a 2k-online-step before/after run on
+cube-triple-play-singletask-task4-v0 gave identical losses, episode CSVs
+and byte-identical checkpoints (recorded in that commit's message). The
+planned per-seed-online-ring fix below is therefore dropped.
+
 Daniel's ruling: the kill test keeps everything exactly as the reference
 ran, wrap and silent uniform fallback included (arms control vs
 explore_v1, 6 seeds, 5-of-6 rule, no new arm). The finding is recorded

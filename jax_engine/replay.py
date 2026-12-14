@@ -11,11 +11,13 @@
     lands at slot n and every later one overwrites offline slots 0, 1, ...
     (replay.py add :80-81, size = max(idx, size)). A slot therefore reads
     from the seed's online buffer iff the cursor has passed it, else from
-    the shared dataset. Note the reference consequence, inherited on
-    purpose: when dataset_size + 1 >= capacity the online region
-    [offline_size, size - span] is empty forever, so online_frac FALLS BACK
-    TO UNIFORM (replay.py _starts :137-142) and online transitions are
-    reachable only where they overwrote offline slots.
+    the shared dataset. Start indices are UNIFORM over [0, size - span],
+    the official QC rule; online transitions are reachable only where
+    they overwrote offline slots. (The former online_frac
+    balanced-sampling option was removed 2026-12-14: with this capacity
+    rule and a dataset at least as large as the configured capacity, the
+    online region was always empty and the option already fell back to
+    the same uniform draw.)
 
     Seeds step in lockstep (one env step per seed per loop step), so the
     cursor and sizes are shared host-side integers; only the DATA differs
@@ -82,7 +84,7 @@ class SeedBatchedReplay:
     """ One shared offline region + per-seed online buffers. """
 
     def __init__(self, offline, num_seeds, chunk_len, capacity_cfg,
-                 online_capacity, chunk_online_frac=0.0):
+                 online_capacity):
         n = offline['obs'].shape[0]
         self.capacity = max(int(capacity_cfg), n + 1)   # experiment.py:237
         self.offline_size = n
@@ -91,9 +93,7 @@ class SeedBatchedReplay:
         self.n_added = 0
         self.num_seeds = int(num_seeds)
         self.chunk_len = int(chunk_len)
-        self.chunk_online_frac = float(chunk_online_frac)
         self.online_capacity = int(online_capacity)
-        self.last_online_frac = 0.0
         self.shared = {k: jnp.asarray(v) for k, v in offline.items()}
         S, C = self.num_seeds, self.online_capacity
         dims = {'obs': offline['obs'].shape[1],
@@ -147,29 +147,13 @@ class SeedBatchedReplay:
 
     # ------------------------------------------------------- start indices
 
-    def starts(self, batch_size, span, rngs, online_frac=None):
-        """ _starts (replay.py:127-145) per seed; rngs: one numpy Generator
+    def starts(self, batch_size, span, rngs):
+        """ _starts per seed: uniform over [0, size - span], the
+            reference's utils/datasets.py rule. rngs: one numpy Generator
             per seed. Returns (S, batch_size) int64. """
-        size = self.size
-        frac = self.chunk_online_frac if online_frac is None \
-            else float(online_frac)
-        hi = size - span + 1
-        n_on = round(batch_size * frac)
-        lo_on = self.offline_size
-        out = []
-        for rng in rngs:
-            if n_on > 0 and lo_on < hi:
-                on = rng.integers(lo_on, hi, size=n_on)
-                uni = rng.integers(0, hi, size=batch_size - n_on)
-                s = np.concatenate([on, uni])
-            else:
-                s = rng.integers(0, hi, size=batch_size)
-            out.append(s)
-        starts = np.stack(out)
-        self.last_online_frac = float(
-            (starts >= self.offline_size).mean()) \
-            if self.offline_size < size else 0.0
-        return starts
+        hi = self.size - span + 1
+        return np.stack([rng.integers(0, hi, size=batch_size)
+                         for rng in rngs])
 
     # ------------------------------------------------------------- gathers
 

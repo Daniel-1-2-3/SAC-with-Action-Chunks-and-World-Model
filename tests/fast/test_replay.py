@@ -1,8 +1,7 @@
 """ Check R1: for identical injected start indices and identical data, the
     fast GPU replay's sample_chunks and sample_model_windows equal the old
     ChunkTransitionReplay's outputs exactly -- in distribution, across
-    episode boundaries, near the ring end after wrapping, and under the
-    online_frac split. """
+    episode boundaries, and near the ring end after wrapping. """
 
 import pathlib
 import sys
@@ -53,12 +52,10 @@ def build_pair(offline_n=200, online_n=150, capacity=1000, num_seeds=2):
     dataset = synthetic_dataset(offline_n)
     old = []
     for s in range(num_seeds):
-        buf = ChunkTransitionReplay(OBS, ACT, H, capacity=capacity,
-                                    online_frac=0.5)
+        buf = ChunkTransitionReplay(OBS, ACT, H, capacity=capacity)
         buf.seed_from_offline(dataset)
         old.append(buf)
-    new = FastChunkReplay(num_seeds, OBS, ACT, H, DEVICE, capacity=capacity,
-                          online_frac=0.5)
+    new = FastChunkReplay(num_seeds, OBS, ACT, H, DEVICE, capacity=capacity)
     new.seed_from_offline(dataset)
     streams = [list(online_stream(online_n, s)) for s in range(num_seeds)]
     for t in range(online_n):
@@ -146,7 +143,7 @@ def test_r1_in_distribution_and_boundaries():
                 same(old_w[key], new_w[key][s], f'seed {s} window {key}')
 
 
-def test_r1_online_region_and_frac_split():
+def test_r1_online_region():
     old, new = build_pair()
     # starts entirely inside the per-seed online region, where the two
     # seeds hold DIFFERENT data -- also proves per-seed separation
@@ -154,15 +151,11 @@ def test_r1_online_region_and_frac_split():
     rng = np.random.default_rng(2)
     starts = rng.integers(lo, hi + 1, size=(2, 32))
     compare_chunks(old, new, starts)
-    # the random online_frac split draws half the starts from the online
-    # region in both engines (statistics only; streams differ by design)
+    # random (uniform) draws still produce a full batch in both engines
     out = new.sample_chunks(64, GAMMA)
     assert out is not None
-    frac = new.last_online_frac.cpu().numpy()
-    assert (frac > 0.2).all() and (frac < 0.8).all()
     o = old[0].sample_chunks(64, 'cpu', np.random.default_rng(3), GAMMA)
     assert o is not None
-    assert 0.2 < old[0].last_online_frac < 0.8
 
 
 def test_r1_ring_wrap():

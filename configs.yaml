@@ -154,14 +154,10 @@ defaults:
     # triple (3M-transition dataset) the online steps wrap the ring and
     # overwrite the oldest offline transitions, exactly as theirs does.
     replay_capacity: 2000000
-    # Balanced replay sampling, EVERY arm: this fraction of each batch's
-    # start indices (critic/actor chunks AND the model's windows) is drawn
-    # from the online region of the buffer, the rest from the whole buffer.
-    # 0.0 = QC's plain uniform sampling. With a 5M offline seed and ~150k
-    # online transitions at 400k steps, uniform sampling shows the learners
-    # ~3% online data, so two arms' different collections look the same to
-    # them. Logged as replay/online_batch_frac.
-    online_frac: 0.0
+    # Start indices are uniform over the whole buffer, QC's plain sampling.
+    # (A balanced online_frac option existed until 2026-12-14; with the
+    # capacity rule above and the 3M cube-triple dataset the online region
+    # was always empty, so it only ever did this same uniform draw.)
     gamma: 0.99
     lr: 3e-4
     hidden_dim: 512
@@ -229,13 +225,10 @@ defaults:
     dropout: 0.01
     # Dynamics heads. 1 = TD-MPC2.
     num_dyn: 1
-    # Balanced sampling for the MODEL's windows, independent of the
-    # policy's chunk.online_frac (which stays at QC's uniform 0.0). This
-    # fraction of every model batch starts in the online region, so the
-    # model fits what the arm is visiting and disagreement there falls;
-    # that fall is what turns "visited" into "not novel". 0.0 = same
-    # uniform sampling as the policy (the earlier behaviour).
-    online_frac: 0.5
+    # The model's windows are sampled uniformly over the whole buffer, like
+    # the policy's chunks (the tdmpc.online_frac balanced option was
+    # removed 2026-12-14: with the 3M dataset and the reference capacity
+    # rule the online region was always empty, so it was already uniform).
     # The novelty reference (the explore arm's d_ref), updated inside
     # every model update:
     #   step     one-step ensemble disagreement at the first real transition

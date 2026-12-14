@@ -156,8 +156,7 @@ def run(config, arm_cls):
     dataset_size = len(train_dataset['observations']) if general.seed_from_offline else 0
     capacity = max(chunk.replay_capacity, dataset_size + 1)
     replay = FastChunkReplay(num_seeds, obs_dim, action_dim, chunk_len, device,
-                             capacity=capacity, online_frac=chunk.online_frac,
-                             base_seed=seeds[0])
+                             capacity=capacity, base_seed=seeds[0])
     if general.seed_from_offline:
         n = replay.seed_from_offline(train_dataset)
         print(f'Seeded replay with {n} offline transitions, shared by '
@@ -203,7 +202,6 @@ def run(config, arm_cls):
             [{} for _ in range(num_seeds)]
         diversity = arm.agent.chunk_diversity(last_batch_obs[0]) \
             if last_batch_obs else None
-        online_frac = replay.last_online_frac.cpu().numpy()
         stats = replay.success_stats
         for s in range(num_seeds):
             metrics = prefixed(per_seed[s], 'sac')
@@ -221,7 +219,6 @@ def run(config, arm_cls):
                 metrics['replay/success_frac_total'] = float(stats['total_frac'][s])
                 metrics['replay/success_frac_online'] = float(stats['online_frac'][s])
                 metrics['replay/success_episodes_online'] = int(stats['online_success'][s])
-                metrics['replay/online_batch_frac'] = float(online_frac[s])
             loggers[s].log(numeric_metrics(metrics), log_step)
 
     def run_eval(log_step, n_updates):

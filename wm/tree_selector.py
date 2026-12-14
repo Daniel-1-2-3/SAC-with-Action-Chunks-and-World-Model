@@ -103,7 +103,7 @@ class TreeSelector(ChunkSelector):
     # ------------------------------------------------------ trust reference
 
     @torch.no_grad()
-    def update_trust_reference(self, replay, rng, online_frac):
+    def update_trust_reference(self, replay, rng):
         """ Measure, per depth, the dynamics-ensemble disagreement the model
             shows on REAL action sequences, so imagined disagreement at
             depth d is compared like with like. Also measures drift: the
@@ -114,8 +114,7 @@ class TreeSelector(ChunkSelector):
             episode. """
         depth = int(self.tree.depth)
         span = depth * self.chunk_len
-        w = replay.sample_model_windows(256, span, self.device, rng,
-                                        online_frac=online_frac)
+        w = replay.sample_model_windows(256, span, self.device, rng)
         if w is None:
             return {}
         keep = (w['valid'][:, :, 0].min(dim=1).values > 0.5).nonzero().squeeze(-1)

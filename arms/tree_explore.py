@@ -106,7 +106,7 @@ class TreeExploreArm(CombinedArm):
         # the selector always holds the real model.
         t = self.config.tdmpc
         w = replay.sample_model_windows(t.batch_size, t.horizon, self.device,
-                                        self.rng, online_frac=t.online_frac)
+                                        self.rng)
         if w is None:
             return {}
         metrics = self.model.update(w['obs'], w['next_obs'], w['action'],
@@ -116,8 +116,7 @@ class TreeExploreArm(CombinedArm):
                                                  w['obs'][:, 0])
         self._model_updates += 1
         if self._model_updates % int(self.config.tree.ref_every) == 1:
-            ref = self.selector.update_trust_reference(
-                replay, self.rng, t.online_frac)
+            ref = self.selector.update_trust_reference(replay, self.rng)
             if ref:
                 self._last_ref_metrics = ref
         if not metrics_on:

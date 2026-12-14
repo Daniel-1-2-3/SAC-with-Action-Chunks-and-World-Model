@@ -68,8 +68,7 @@ def main():
     replay = jr.SeedBatchedReplay(
         offline, S, chunk_len,
         capacity_cfg=int(config.chunk.replay_capacity),
-        online_capacity=args.warmup + args.steps + args.split_steps + 64,
-        chunk_online_frac=float(config.chunk.online_frac))
+        online_capacity=args.warmup + args.steps + args.split_steps + 64)
     e = config.wm_explore
     stacked = je.init_stacked(seeds, obs_dim, action_dim, qc_cfg, wm_cfg,
                               int(e.num_dyn))
@@ -94,8 +93,7 @@ def main():
         nonlocal stacked
         t = config.tdmpc
         if i % int(t.train_every) == 0:
-            ws = replay.starts(int(t.batch_size), int(t.horizon), gens,
-                               online_frac=float(t.online_frac))
+            ws = replay.starts(int(t.batch_size), int(t.horizon), gens)
             stacked, _ = wm_step(stacked, replay.gather_windows(ws),
                                  keys(2, i))
         cs = replay.starts(int(config.chunk.batch_size), chunk_len, gens)
@@ -152,8 +150,7 @@ def main():
         t0 = time.perf_counter()
         t = config.tdmpc
         if i % int(t.train_every) == 0:
-            ws = replay.starts(int(t.batch_size), int(t.horizon), gens,
-                               online_frac=float(t.online_frac))
+            ws = replay.starts(int(t.batch_size), int(t.horizon), gens)
             stacked, _ = wm_step(stacked, replay.gather_windows(ws),
                                  keys(4, i))
         if timers is not None:

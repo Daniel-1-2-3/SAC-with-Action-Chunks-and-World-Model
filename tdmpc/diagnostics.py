@@ -59,7 +59,7 @@ def model_report(model, policy, replay, chunk_len, depth, gamma, device, rng,
     span = chunk_len * depth
     half = max(num_windows // 2, 3)
     w_hit = replay.sample_reward_windows(half, span, device, rng)
-    w_uni = replay.sample_model_windows(half, span, device, rng, online_frac=0.0)
+    w_uni = replay.sample_model_windows(half, span, device, rng)
     if w_uni is None:
         return {}
     w = w_uni if w_hit is None else {
@@ -185,8 +185,7 @@ def chunk_q_report(model, policy, replay, chunk_len, device, rng,
 
     hit = grab(replay.sample_reward_windows(half, chunk_len, device, rng,
                                             thresh=hit_thresh))
-    uni = grab(replay.sample_model_windows(half, chunk_len, device, rng,
-                                           online_frac=0.0))
+    uni = grab(replay.sample_model_windows(half, chunk_len, device, rng))
     if uni is None:
         return {}
 

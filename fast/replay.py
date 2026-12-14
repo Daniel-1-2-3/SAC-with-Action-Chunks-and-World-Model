@@ -35,20 +35,18 @@ class FastChunkReplay:
 
     def __init__(self, num_seeds, obs_dim, action_dim, chunk_len, device,
                  capacity=1_000_000, success_reward_thresh=-1.0,
-                 online_frac=0.0, base_seed=0):
+                 base_seed=0):
         self.num_seeds = int(num_seeds)
         self.obs_dim = int(obs_dim)
         self.action_dim = int(action_dim)
         self.chunk_len = int(chunk_len)
         self.capacity = int(capacity)
         self.device = device
-        self.online_frac = float(online_frac)
         # -1.0 is the sparse "no progress" baseline on the cube tasks; any
         # reward above it means a subtask succeeded at that step (the old
         # buffer's convention).
         self.success_reward_thresh = float(success_reward_thresh)
         self.offline_size = 0
-        self.last_online_frac = torch.zeros(self.num_seeds, device=device)
         self._dims = {'obs': obs_dim, 'action': action_dim, 'reward': 1,
                       'next_obs': obs_dim, 'mask': 1, 'terminal': 1}
         self._offline = {}      # field -> (offline_size, dim), shared
@@ -216,41 +214,20 @@ class FastChunkReplay:
 
     # ------------------------------------------------------------ sampling
 
-    def _starts(self, batch_size, span, online_frac=None, starts=None):
-        """ The old _starts, per seed: online_frac of the start indices
-            from [offline_size, size - span], the rest uniform over
-            [0, size - span], with a uniform fallback while the online
-            region has no room. `starts` (seeds, batch) long bypasses the
+    def _starts(self, batch_size, span, starts=None):
+        """ The old _starts, per seed: uniform over [0, size - span], the
+            reference's rule. `starts` (seeds, batch) long bypasses the
             random draw -- the equivalence tests inject indices there. """
         if starts is not None:
-            starts = torch.as_tensor(starts, dtype=torch.long, device=self.device)
-            self._note_online_frac(starts)
-            return starts
-        frac = self.online_frac if online_frac is None else float(online_frac)
-        n_on = int(round(batch_size * frac))
-        lo_on = self.offline_size
+            return torch.as_tensor(starts, dtype=torch.long,
+                                   device=self.device)
         per_seed = []
         for s in range(self.num_seeds):
             hi = int(self.size[s]) - span + 1
             g = self.generators[s]
-            if n_on > 0 and lo_on < hi:
-                on = torch.randint(lo_on, hi, (n_on,), generator=g, device=self.device)
-                uni = torch.randint(0, hi, (batch_size - n_on,), generator=g,
-                                    device=self.device)
-                per_seed.append(torch.cat([on, uni]))
-            else:
-                per_seed.append(torch.randint(0, hi, (batch_size,), generator=g,
-                                              device=self.device))
-        starts = torch.stack(per_seed)
-        self._note_online_frac(starts)
-        return starts
-
-    def _note_online_frac(self, starts):
-        # Stays on the device: the logging layer pulls it on logging steps.
-        if self.offline_size < self._size_floor:
-            self.last_online_frac = (starts >= self.offline_size).float().mean(dim=1)
-        else:
-            self.last_online_frac = torch.zeros(self.num_seeds, device=self.device)
+            per_seed.append(torch.randint(0, hi, (batch_size,), generator=g,
+                                          device=self.device))
+        return torch.stack(per_seed)
 
     def _pool_chunk(self, rewards, masks, terminals, gamma):
         """ pool_chunk_np, same accumulation order so values are
@@ -315,14 +292,12 @@ class FastChunkReplay:
             'valid': self._step_valid(terminals).unsqueeze(-1),
         }
 
-    def sample_model_windows(self, batch_size, horizon, online_frac=None,
-                             starts=None):
+    def sample_model_windows(self, batch_size, horizon, starts=None):
         """ The old sample_model_windows for every seed: dict of
             (S, B, H, ...) tensors, or None while the buffer is too small. """
         if self._size_floor < horizon:
             return None
-        starts = self._starts(batch_size, horizon, online_frac=online_frac,
-                              starts=starts)
+        starts = self._starts(batch_size, horizon, starts=starts)
         return self._windows(starts, horizon)
 
     def sample_reward_windows(self, batch_size, horizon, thresh=None):
