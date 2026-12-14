@@ -436,11 +436,24 @@ locally (sandbox CPU):
       max abs diff over actions and stored transitions: 0.000e+00
     B1 (env half) PASSED per the 2026-12-11 ruling
 
-    (e8_e9_b123 re-run result appended below)
+    E8: beta-0 explore vs control over 50 decisions x 6 seeds: 300/300 identical (index == critic argmax, chunks bitwise)
+    E9: save at 50, load, continue to 100 vs uninterrupted: bitwise identical
+    B1 (update half): 300 updates: max param rel diff 0.000197 -- the known width-compilation residual, reported not gated per the 2026-12-11 ruling (sanity ceiling 1e-2)
+    B2: perturbing seed 0's batch at update 5: seed 1 bitwise unchanged: True; seed 0 changed: True
+    B3: jit cache sizes -- qc_step: 2, wm_step: 2
+    E8, E9, B1(update half), B2, B3 PASSED
 
 A tiny branch run with a forced eval also exercised the eval path's new
 unpack: eval_log.csv written normally, coherence nonzero (0.100514 on
 the 60-step stand-in run).
+
+**f8d813e probe variant** (the optional 3b isolation command, same tiny
+form against /home/user/sep_f8d813e):
+
+    done: 60 steps, 12 decisions, 0 episodes -> /workspace/explore_diff_proof/sep_probe_f8d_seed0.csv
+
+with the same first-row signature (ratio ~3.5e5 saturated at ema=1e-8,
+exploit-first bandit arm).
 
 ---
 
