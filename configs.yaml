@@ -105,6 +105,15 @@ defaults:
     # tdmpc.num_dyn stays 1 for every other arm). >= 2 required for
     # novelty=model.
     num_dyn: 4
+    # Share of each WORLD-MODEL window batch drawn from this seed's own
+    # online data (start row uniform over the written online rows; the
+    # rest of the batch stays uniform over the whole buffer). ICM-style:
+    # the heads train on what the agent visits, so disagreement -- and the
+    # novelty bonus -- fades there. 0.0 = exactly the previous behaviour
+    # (all-uniform). Applies to BOTH arms' world models; JAX engine only
+    # (the torch engines refuse a nonzero value). QC critic/actor sampling
+    # is untouched.
+    wm_online_frac: 0.0
     # bandit  per-episode beta in {0, beta}, sliding-window UCB on real
     #         returns
     # gate    learning-progress gate (kept for reproducibility)

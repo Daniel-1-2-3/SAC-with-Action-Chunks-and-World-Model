@@ -121,6 +121,10 @@ class SeedLogger:
 
 
 def run(config, arm_cls):
+    if float(config.wm_explore.wm_online_frac) != 0.0:
+        raise NotImplementedError(
+            'wm_explore.wm_online_frac is implemented only in the JAX '
+            'engine (train_jax.py); this engine would silently ignore it')
     general = config.general
     chunk = config.chunk
     engine = config.engine

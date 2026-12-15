@@ -94,6 +94,9 @@ class SeedBatchedReplay:
         self.num_seeds = int(num_seeds)
         self.chunk_len = int(chunk_len)
         self.online_capacity = int(online_capacity)
+        # wm_starts bookkeeping (host-side, log-only).
+        self.last_wm_online_frac = np.zeros(self.num_seeds)
+        self.wm_online_windows_checked = 0
         self.shared = {k: jnp.asarray(v) for k, v in offline.items()}
         S, C = self.num_seeds, self.online_capacity
         dims = {'obs': offline['obs'].shape[1],
@@ -121,6 +124,8 @@ class SeedBatchedReplay:
         # arrays with the exact pre-jit op order.
         self._gather_chunks_jit = jax.jit(self._gather_chunks_impl)
         self._gather_windows_jit = jax.jit(self._gather_windows_impl)
+        self._gather_windows_mixed_jit = jax.jit(
+            self._gather_windows_mixed_impl)
 
     def __len__(self):
         return self.size
@@ -154,6 +159,61 @@ class SeedBatchedReplay:
         hi = self.size - span + 1
         return np.stack([rng.integers(0, hi, size=batch_size)
                          for rng in rngs])
+
+    def wm_starts(self, batch_size, span, rngs, wm_rngs, online_frac):
+        """ Start indices for the WORLD MODEL's windows
+            (wm_explore.wm_online_frac). Always draws the full uniform
+            batch from `rngs` with the exact call starts() makes, so the
+            shared per-seed generators advance identically whatever
+            online_frac is and every later QC draw stays bitwise
+            unchanged. With online_frac > 0 and at least one full window
+            written, the FIRST n_on = round(batch_size * online_frac)
+            positions are replaced by starts into this seed's online
+            buffer, drawn from `wm_rngs` (dedicated per-seed generators,
+            used for nothing else): uniform over [0, n_added - span], so
+            the whole window lies inside written rows. Windows that cross
+            an episode boundary are masked by the gather exactly like
+            ring windows, never rejected.
+
+            Returns (ring_starts, online_starts):
+              online_starts None  -> ring_starts is the full (S, B) batch
+                                     (online_frac 0, n_on 0, or fewer than
+                                     span online rows yet: today's exact
+                                     path);
+              otherwise           -> ring_starts (S, B - n_on) uniform ring
+                                     addresses, online_starts (S, n_on)
+                                     online-buffer row indices, gathered by
+                                     gather_windows_mixed.
+
+            Also records (host-side, log-only) last_wm_online_frac: per
+            seed, the fraction of this batch's windows whose START row is
+            online data -- the forced n_on plus uniform draws that landed
+            on overwritten ring slots. """
+        hi = self.size - span + 1
+        uni = np.stack([rng.integers(0, hi, size=batch_size)
+                        for rng in rngs])
+        # gather_windows reads chunk_len rows per window (the engine runs
+        # with horizon == chunk_len); the online bound must cover what is
+        # actually read.
+        assert self.chunk_len <= span, (self.chunk_len, span)
+        n_on = round(batch_size * float(online_frac))
+        idx0 = self.offline_size % self.capacity
+        if n_on == 0 or self.n_added < span:
+            t = np.mod(uni - idx0, self.capacity)
+            self.last_wm_online_frac = (t < self.n_added).mean(axis=1)
+            return uni, None
+        max_start = self.n_added - span
+        on = np.stack([wrng.integers(0, max_start + 1, size=n_on)
+                       for wrng in wm_rngs])
+        # Trap-4 debug assert: every online window lies inside written rows.
+        assert int(on.max()) <= max_start and int(on.min()) >= 0, \
+            (int(on.min()), int(on.max()), max_start)
+        self.wm_online_windows_checked += on.size
+        ring = uni[:, n_on:]
+        t = np.mod(ring - idx0, self.capacity)
+        self.last_wm_online_frac = (n_on + (t < self.n_added).sum(axis=1)) \
+            / batch_size
+        return ring, on
 
     # ------------------------------------------------------------- gathers
 
@@ -221,6 +281,42 @@ class SeedBatchedReplay:
         return self._gather_windows_jit(self.online,
                                         jnp.int32(self.n_added),
                                         jnp.asarray(starts, jnp.int32))
+
+    def _gather_windows_mixed_impl(self, online, n_added, on_starts,
+                                   ring_starts):
+        """ Windows for wm_starts' split batch: the first n_on windows
+            read this seed's online buffer DIRECTLY by row (an online
+            window can wrap the ring boundary in slot space, so it has no
+            ring-start representation), the rest are the existing ring
+            read. Same per-row fields and the same step_valid masking as
+            _gather_windows_impl; concatenated along the batch axis with
+            the online windows first ('overwrite the first n_on'). Shapes
+            are fixed per (n_on, batch) pair, so one compilation. """
+        h = self.chunk_len
+        S, n_on = on_starts.shape
+        window = on_starts[..., None] + jnp.arange(h, dtype=jnp.int32)
+        take = lambda key: jnp.take_along_axis(
+            online[key], window.reshape(S, -1, 1).astype(jnp.int32),
+            axis=1).reshape(S, n_on, h, -1)
+        on_terminals = take('terminal')[..., 0]
+        on_part = {'obs': take('obs'), 'next_obs': take('next_obs'),
+                   'action': take('action'), 'reward': take('reward'),
+                   'mask': take('mask'),
+                   'valid': step_valid(on_terminals)[..., None]}
+        if ring_starts.shape[-1] == 0:
+            # wm_online_frac 1.0: the whole batch is online windows (the
+            # shape is static under jit, so this is a compile-time branch;
+            # _read_impl's reshape cannot take a zero-size batch).
+            return on_part
+        ring_part = self._gather_windows_impl(online, n_added, ring_starts)
+        return {k: jnp.concatenate([on_part[k], ring_part[k]], axis=1)
+                for k in ring_part}
+
+    def gather_windows_mixed(self, ring_starts, online_starts):
+        return self._gather_windows_mixed_jit(
+            self.online, jnp.int32(self.n_added),
+            jnp.asarray(online_starts, jnp.int32),
+            jnp.asarray(ring_starts, jnp.int32))
 
 
 def dataset_sha256_or_die(path, expected):

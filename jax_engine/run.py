@@ -356,6 +356,14 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
     bandits = [js.EpisodeBandit(int(e.bandit_window), float(e.bandit_c))
                for _ in seeds]
     gens = [np.random.default_rng(int(s)) for s in seeds]
+    # wm_explore.wm_online_frac: share of each WORLD-MODEL window batch
+    # forced onto this seed's online data. The online start rows come from
+    # these DEDICATED per-seed generators (used for nothing else), so the
+    # shared `gens` advance identically whatever the fraction is and every
+    # QC draw stays bitwise unchanged (see replay.wm_starts).
+    wm_online_frac = float(config.wm_explore.wm_online_frac)
+    assert 0.0 <= wm_online_frac <= 1.0, wm_online_frac
+    wm_gens = [np.random.default_rng(1_000_000_007 + int(s)) for s in seeds]
 
     eval_csvs = [SeedCSV(out_dir / f'seed{s}' / 'eval_log.csv',
                          EVAL_CSV_FIELDS,
@@ -381,6 +389,14 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
     for p in metrics_files:
         p.parent.mkdir(parents=True, exist_ok=True)
 
+    # Check-only hook (log-only): dump the QC start indices of the first
+    # 500 updates, for the proof that wm_online_frac never shifts them.
+    _dump_starts_dir = None
+    if os.environ.get('JAX_ENGINE_DUMP_QC_STARTS'):
+        _dump_starts_dir = pathlib.Path(
+            os.environ['JAX_ENGINE_DUMP_QC_STARTS'])
+        _dump_starts_dir.mkdir(parents=True, exist_ok=True)
+
     def train_updates(step_index, phase_key, log_step=None):
         """ One loop step's gradient work: wm every train_every, one QC.
             Every log_every steps the per-seed training metrics (critic Q,
@@ -393,9 +409,11 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
         row = [{} for _ in seeds] if on else None
         t = config.tdmpc
         if step_index % int(t.train_every) == 0:
-            wstarts = replay.starts(int(t.batch_size), int(t.horizon),
-                                    gens)
-            wb = replay.gather_windows(wstarts)
+            ring, on_starts = replay.wm_starts(int(t.batch_size),
+                                               int(t.horizon), gens,
+                                               wm_gens, wm_online_frac)
+            wb = (replay.gather_windows(ring) if on_starts is None
+                  else replay.gather_windows_mixed(ring, on_starts))
             keys = jnp.stack([train_step_key(2, int(s),
                                              phase_key + step_index)
                               for s in seeds])
@@ -406,8 +424,17 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
                     vals = np.asarray(wparts[k])
                     for i in range(S):
                         row[i][f'wm/{k}'] = float(vals[i])
+                if wm_online_frac > 0.0:
+                    # Gated so the 0.0 default's metrics.jsonl stays
+                    # byte-identical to pre-key runs (proof P1).
+                    for i in range(S):
+                        row[i]['wm/online_batch_frac'] = float(
+                            replay.last_wm_online_frac[i])
         cstarts = replay.starts(int(config.chunk.batch_size), chunk_len,
                                 gens)
+        if _dump_starts_dir is not None and n_updates < 500:
+            np.save(_dump_starts_dir / f'qc_{phase_key}_{step_index}.npy',
+                    cstarts)
         cb = replay.gather_chunks(cstarts, qc_cfg['gamma'])
         keys = jnp.stack([train_step_key(1, int(s),
                                          phase_key + step_index)
@@ -564,6 +591,13 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
                  'bandits': [{'pulls': b.pulls, 'arm': b.arm}
                              for b in bandits],
                  'replay_n_added': replay.n_added}
+        if wm_online_frac > 0.0:
+            # Optional key: at 0.0 the dedicated WM-online generators are
+            # never drawn from (their fresh init is exact on load), and
+            # omitting it keeps 0.0 checkpoints byte-identical to pre-key
+            # ones (proof P1).
+            extra['wm_gen_states'] = [g.bit_generator.state
+                                      for g in wm_gens]
         path = out_dir / f'engine_{tag}.ckpt'
         je.save_checkpoint(path, stacked, extra)
         print(f'checkpoint saved: {path}', flush=True)
@@ -597,6 +631,12 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
         stacked = loaded
         n_updates = extra['n_updates']
         for g, st in zip(gens, extra['gen_states']):
+            g.bit_generator.state = st
+        # Older checkpoints (engine_offline.ckpt included) predate the
+        # dedicated WM-online generators; they stay at their fresh init,
+        # which is exact: nothing had drawn from them by any offline save
+        # (n_added == 0 throughout the offline phase).
+        for g, st in zip(wm_gens, extra.get('wm_gen_states', [])):
             g.bit_generator.state = st
         for b, bs in zip(bandits, extra['bandits']):
             b.pulls = list(bs['pulls'])
@@ -633,6 +673,9 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
                ep_csvs, decide, run_eval, save, train_updates,
                offline_steps, chunk_len, action_dim, wlog)
     envs.close()
+    if replay.wm_online_windows_checked:
+        print(f'wm online windows checked by the bounds assert: '
+              f'{replay.wm_online_windows_checked}', flush=True)
     if use_wandb:
         import wandb
         wandb.finish()
