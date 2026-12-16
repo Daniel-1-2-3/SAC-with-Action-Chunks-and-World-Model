@@ -189,6 +189,11 @@ def run(config, arm_cls):
         raise NotImplementedError(
             'wm_explore.wm_online_frac is implemented only in the JAX '
             'engine (train_jax.py); this engine would silently ignore it')
+    if str(config.wm_explore.novelty_mode) != 'ref_ratio':
+        raise NotImplementedError(
+            f"wm_explore.novelty_mode={config.wm_explore.novelty_mode!r}: "
+            f"this engine implements only 'ref_ratio'; 'disagreement' "
+            f"exists only in the JAX engine (train_jax.py)")
     if str(config.wm_explore.controller) not in ('bandit', 'gate'):
         raise NotImplementedError(
             f"wm_explore.controller={config.wm_explore.controller!r}: this "

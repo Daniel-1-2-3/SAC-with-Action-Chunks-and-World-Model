@@ -135,9 +135,11 @@ def main():
         emas = jnp.full((N_SEEDS,), 0.01)
         gs = jnp.ones((N_SEEDS,))
         ic, icr, cc, _, _ = sel_control(stacked['qc'], stacked['wm'], states,
-                                     keys, emas, gs, True)
+                                     keys, emas, gs,
+                                     jnp.zeros((N_SEEDS,)), True)
         ie, _ier, ce, _, _ = sel_explore0(stacked['qc'], stacked['wm'], states,
-                                      keys, emas, gs, True)
+                                      keys, emas, gs,
+                                      jnp.zeros((N_SEEDS,)), True)
         for s in range(N_SEEDS):
             _, _, cs = js.score_candidates(
                 jax.tree.map(lambda x, s=s: x[s], stacked['qc']),

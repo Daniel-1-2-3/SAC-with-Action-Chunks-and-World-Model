@@ -34,8 +34,10 @@ import jax.numpy as jnp
 import numpy as np
 
 from jax_engine import engine as je
+from jax_engine import nets as jn
 from jax_engine import replay as jr
 from jax_engine import select as js
+from jax_engine import wm as jwm
 
 OFFICIAL_HASHES = {
     'cube-triple-play-v0.npz':
@@ -349,8 +351,20 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
                               num_dyn)
     qc_step, wm_step = je.make_update_fns(qc_cfg, wm_cfg,
                                           track_novelty=(beta > 0.0))
+    novelty_mode = str(config.wm_explore.novelty_mode)
+    if novelty_mode not in ('disagreement', 'ref_ratio'):
+        raise ValueError(
+            f"wm_explore.novelty_mode={novelty_mode!r}: the JAX engine "
+            f"implements 'disagreement' and 'ref_ratio'")
+    if novelty_mode == 'disagreement' \
+            and float(config.wm_explore.nu_cap) != 1.0:
+        raise ValueError(
+            f"wm_explore.nu_cap={config.wm_explore.nu_cap!r} is unused "
+            f"under novelty_mode 'disagreement'; only the default 1.0 is "
+            f"accepted there")
     sel_cfg = {'n_candidates': int(config.chunk.select_n), 'beta': beta,
-               'nu_cap': float(config.wm_explore.nu_cap)}
+               'nu_cap': float(config.wm_explore.nu_cap),
+               'novelty_mode': novelty_mode}
     select_fn = je.make_select_fn(qc_cfg, sel_cfg)
     e = config.wm_explore
     # Keys the JAX engine does NOT implement: refuse a non-default value
@@ -394,8 +408,13 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
                          {'arm': arm_name, 'env': general.env_name,
                           'seed': int(s), 'chunk_len': chunk_len})
                  for s in seeds]
+    # mean_cand_disagreement is appended (at the END, so old readers
+    # still work) only for bonus-scoring runs; control's episodes.csv
+    # keeps its exact old shape.
+    ep_fields = EPISODE_CSV_FIELDS + (['mean_cand_disagreement']
+                                      if beta > 0.0 else [])
     ep_csvs = [SeedCSV(out_dir / f'seed{s}' / 'episodes.csv',
-                       EPISODE_CSV_FIELDS,
+                       ep_fields,
                        {'arm': arm_name, 'seed': int(s)}) for s in seeds]
     eef_slice = tuple(config.chunk.eef_slice)
     import json
@@ -412,6 +431,115 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
     metrics_files = [out_dir / f'seed{s}' / 'metrics.jsonl' for s in seeds]
     for p in metrics_files:
         p.parent.mkdir(parents=True, exist_ok=True)
+
+    # novelty_mode 'disagreement' calibration state: the fixed per-seed
+    # weight w = beta * sigma_Q0 / d0, computed ONCE when online training
+    # starts (or restored from a checkpoint that carries it) and never
+    # updated. cal['w'] is a (S,) float32 jnp array once set.
+    cal = {'w': None, 'd0': None, 'sigma_Q0': None,
+           'n_states': 0, 'restored': False}
+    CAL_STATES = 4096
+    CAL_CHUNK = 256
+    CAL_KEY_BASE = 11            # fold_in base, used for nothing else
+
+    def calibrate():
+        """ d0: mean candidate path-disagreement, sigma_Q0: mean critic
+            candidate-score std, over CAL_STATES states drawn uniformly
+            (with replacement) from the OFFLINE dataset rows
+            [0, offline_size) of the shared buffer -- at online start no
+            ring slot is overwritten, so these are exactly the dataset
+            rows. Candidates come from the same scoring path as
+            collection (score_candidates: one-step actor, clip, q_agg) on
+            the networks as loaded, before any online update. Randomness
+            is DEDICATED (trap 1): numpy default_rng(2_000_000_033 +
+            seed) for the state rows, fold_in base CAL_KEY_BASE for the
+            candidate noise; neither touches gens/wm_gens or any
+            existing key stream. Float32 throughout (the scoring path's
+            dtype). """
+        n = sel_cfg['n_candidates']
+        chunk_dim = action_dim * chunk_len
+
+        def one_state(qc_p, wm_p, state, key):
+            noise = jax.random.normal(key, (n, chunk_dim))
+            cands, _, cs = js.score_candidates(qc_p, state, noise,
+                                               qc_cfg['q_agg'])
+            feat_n = jnp.broadcast_to(state.reshape(1, -1),
+                                      (n, state.shape[-1]))
+            acts = cands.reshape(n, chunk_len, action_dim)
+            d = jwm.path_disagreement(wm_p, jn.encode(wm_p, feat_n), acts)
+            return d.mean(), cs.std()
+
+        per_chunk = jax.jit(jax.vmap(jax.vmap(one_state,
+                                              in_axes=(None, None, 0, 0)),
+                                     in_axes=(0, 0, 0, 0)))
+        rngs = [np.random.default_rng(2_000_000_033 + int(s))
+                for s in seeds]
+        rows = np.stack([r.integers(0, replay.offline_size, CAL_STATES)
+                         for r in rngs])                     # (S, N)
+        d_sum = np.zeros(S, np.float64)
+        s_sum = np.zeros(S, np.float64)
+        used = 0
+        for c0 in range(0, CAL_STATES, CAL_CHUNK):
+            idx = rows[:, c0:c0 + CAL_CHUNK]
+            states_c = jnp.stack([replay.shared['obs'][idx[i]]
+                                  for i in range(S)])
+            keys = jnp.stack([
+                jnp.stack([_folded_key(CAL_KEY_BASE, (int(s), c0 + j))
+                           for j in range(idx.shape[1])])
+                for s in seeds])
+            d_c, s_c = per_chunk(stacked['qc'], stacked['wm'], states_c,
+                                 keys)
+            d_sum += np.asarray(d_c, np.float64).sum(axis=1)
+            s_sum += np.asarray(s_c, np.float64).sum(axis=1)
+            used += idx.shape[1]
+        d0 = (d_sum / used).astype(np.float32)
+        sigma_q0 = (s_sum / used).astype(np.float32)
+        if not np.isfinite(d0).all() or (d0 <= 0).any() \
+                or not np.isfinite(sigma_q0).all():
+            raise ValueError(
+                f'calibration failed: d0 must be finite and > 0 and '
+                f'sigma_Q0 finite; got d0={d0.tolist()} '
+                f'sigma_Q0={sigma_q0.tolist()} over {used} states')
+        w = (beta * sigma_q0 / d0).astype(np.float32)
+        cal.update(w=jnp.asarray(w, jnp.float32), d0=d0,
+                   sigma_Q0=sigma_q0, n_states=used, restored=False)
+        _log_calibration('calibrated')
+
+    def _log_calibration(how):
+        print(f'novelty calibration ({how}): '
+              + '  '.join(f'seed{int(s)}: w={float(cal["w"][i]):.6g} '
+                          f'd0={float(cal["d0"][i]):.6g} '
+                          f'sigma_Q0={float(cal["sigma_Q0"][i]):.6g}'
+                          for i, s in enumerate(seeds))
+              + f'  ({cal["n_states"]} calibration states per seed)',
+              flush=True)
+        import json as _json
+        for i, s in enumerate(seeds):
+            row = {'step': int(general.num_offline_steps),
+                   'calibration/w': float(cal['w'][i]),
+                   'calibration/d0': float(cal['d0'][i]),
+                   'calibration/sigma_Q0': float(cal['sigma_Q0'][i]),
+                   'calibration/n_states': CAL_STATES,
+                   'calibration/n_used': int(cal['n_states']),
+                   'calibration/restored': int(cal['restored'])}
+            with open(metrics_files[i], 'a') as f:
+                f.write(_json.dumps(row) + '\n')
+        wlog({f'seed{int(s)}/calibration/{k}': v
+              for i, s in enumerate(seeds)
+              for k, v in (('w', float(cal['w'][i])),
+                           ('d0', float(cal['d0'][i])),
+                           ('sigma_Q0', float(cal['sigma_Q0'][i])))},
+             int(general.num_offline_steps))
+        info_path = out_dir / 'run_info.json'
+        info = _json.loads(info_path.read_text())
+        info['calibration'] = {
+            str(int(s)): {'w': float(cal['w'][i]),
+                          'd0': float(cal['d0'][i]),
+                          'sigma_Q0': float(cal['sigma_Q0'][i])}
+            for i, s in enumerate(seeds)}
+        info['calibration_n_states'] = CAL_STATES
+        info['calibration_n_used'] = int(cal['n_states'])
+        info_path.write_text(_json.dumps(info, indent=2))
 
     # Check-only hook (log-only): dump the QC start indices of the first
     # 500 updates, for the proof that wm_online_frac never shifts them.
@@ -489,9 +617,16 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
             consumed only by the optional decision log. """
         emas = stacked['ema']
         gs = jnp.asarray([b.gate for b in bandits], jnp.float32)
+        if collecting and beta > 0.0 and novelty_mode == 'disagreement':
+            # Trap 6: no collection decision may run uncalibrated. The
+            # eval path (collecting=False) never reads w.
+            assert cal['w'] is not None, \
+                'collection decision before calibration'
+        w_arr = cal['w'] if cal['w'] is not None \
+            else jnp.zeros((S,), jnp.float32)
         idx, crit_idx, take, bonus_mean, aux = select_fn(
             stacked['qc'], stacked['wm'], jnp.asarray(states), keys, emas,
-            gs, collecting)
+            gs, w_arr, collecting)
         chunks = np.asarray(take).reshape(S, chunk_len, action_dim)
         aux = {k: np.asarray(v) for k, v in aux.items()}
         aux['idx'] = np.asarray(idx)
@@ -627,6 +762,16 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
             # ones (proof P1).
             extra['wm_gen_states'] = [g.bit_generator.state
                                       for g in wm_gens]
+        if cal['w'] is not None:
+            # Every online-phase save carries the calibration; a load that
+            # finds it restores it and never recalibrates (ruled option a,
+            # 2026-12-16). ref_ratio runs never set it, so their
+            # checkpoints stay byte-identical to 10c7f1f's.
+            extra['calibration'] = {
+                'w': [float(x) for x in np.asarray(cal['w'])],
+                'd0': [float(x) for x in np.asarray(cal['d0'])],
+                'sigma_Q0': [float(x) for x in np.asarray(cal['sigma_Q0'])],
+                'n_states': int(cal['n_states'])}
         path = out_dir / f'engine_{tag}.ckpt'
         je.save_checkpoint(path, stacked, extra)
         print(f'checkpoint saved: {path}', flush=True)
@@ -675,6 +820,13 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
             for b, bs in zip(bandits, extra.get('bandits', [])):
                 b.pulls = list(bs['pulls'])
                 b.arm = int(bs['arm'])
+        if 'calibration' in extra:
+            cb = extra['calibration']
+            cal.update(w=jnp.asarray(cb['w'], jnp.float32),
+                       d0=np.asarray(cb['d0'], np.float32),
+                       sigma_Q0=np.asarray(cb['sigma_Q0'], np.float32),
+                       n_states=int(cb['n_states']), restored=True)
+            _log_calibration('restored from checkpoint')
         print(f'branched from {load_ckpt} at {n_updates} update steps')
 
     # ------------------------------------------------------------ offline
@@ -702,6 +854,12 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
         print(f'Offline phase done: {n_updates} update steps')
 
     # ------------------------------------------------------------- online
+    if beta > 0.0 and novelty_mode == 'disagreement' \
+            and int(general.num_online_steps) > 0 and cal['w'] is None:
+        # Once, after any offline phase / checkpoint load and before the
+        # first collection decision; never again mid-run (a checkpoint
+        # that carried a calibration block was restored above instead).
+        calibrate()
     run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
                qc_step, wm_step, select_fn, bandits, gens, eval_csvs,
                ep_csvs, decide, run_eval, save, train_updates,
@@ -728,7 +886,12 @@ def run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
     ep_suc = np.zeros(S, bool)
     ep_bonus_changed = np.zeros(S)
     ep_bonus_sum = np.zeros(S)
+    ep_d_sum = np.zeros(S)
     ep_decisions = np.zeros(S)
+    # mean_cand_disagreement is written only for bonus-scoring runs (same
+    # rule as the ep_csvs field list in run()).
+    beta_rt = 0.0 if arm_name == 'control' \
+        else float(config.wm_explore.beta)
     for b in bandits:
         b.begin_episode()
 
@@ -767,6 +930,7 @@ def run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
                     pos[i] = 0
                     ep_bonus_changed[i] += float(changed[i])
                     ep_bonus_sum[i] += float(bonus_mean[i])
+                    ep_d_sum[i] += float(aux['d_mean'][i])
                     ep_decisions[i] += 1
                     if dlog_files is not None:
                         with open(dlog_files[i], 'a') as f:
@@ -800,6 +964,10 @@ def run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
             idxs = [i for i in range(S) if done[i]]
             for i in idxs:
                 bandits[i].report_episode_return(float(ep_ret[i]))
+                extra_cols = {}
+                if beta_rt > 0.0:
+                    extra_cols['mean_cand_disagreement'] = round(
+                        float(ep_d_sum[i] / max(ep_decisions[i], 1)), 9)
                 ep_csvs[i].append(
                     end_step=global_step + 1,
                     **{'return': round(float(ep_ret[i]), 4)},
@@ -810,7 +978,8 @@ def run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
                         6),
                     frac_bonus_changed_pick=round(
                         float(ep_bonus_changed[i]
-                              / max(ep_decisions[i], 1)), 4))
+                              / max(ep_decisions[i], 1)), 4),
+                    **extra_cols)
                 p = f'seed{int(seeds[i])}/episode'
                 wlog({f'{p}/return': float(ep_ret[i]),
                       f'{p}/success_ever': float(ep_suc[i]),
@@ -824,6 +993,7 @@ def run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
                 ep_suc[i] = False
                 ep_bonus_changed[i] = 0.0
                 ep_bonus_sum[i] = 0.0
+                ep_d_sum[i] = 0.0
                 ep_decisions[i] = 0
                 bandits[i].begin_episode()
                 pos[i] = chunk_len

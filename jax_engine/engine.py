@@ -163,7 +163,7 @@ def make_select_fn(qc_cfg, sel_cfg):
     AUX_KEYS = ('sigma_q', 'd_mean', 'ratio_mean', 'nu_mean', 'nu_max',
                 'nu_frac_active', 'nu_frac_saturated')
 
-    def one(qc_params, wm_params, state, key, ema, g, collecting):
+    def one(qc_params, wm_params, state, key, ema, g, w, collecting):
         cand_noise = jax.random.normal(key, (n, chunk_dim))
         cands, qs, critic_score = js.score_candidates(
             qc_params, state, cand_noise, qc_cfg['q_agg'])
@@ -171,10 +171,15 @@ def make_select_fn(qc_cfg, sel_cfg):
         if sel_cfg['beta'] > 0.0 and collecting:
             feat_n = jnp.broadcast_to(state.reshape(1, -1),
                                       (n, state.shape[-1]))
-            score, bonus, _, aux = js.explore_bonus(
-                wm_params, feat_n, cands, qs, critic_score, ema, g,
-                sel_cfg['beta'], sel_cfg['nu_cap'], qc_cfg['chunk_len'],
-                qc_cfg['action_dim'])
+            if sel_cfg.get('novelty_mode', 'ref_ratio') == 'disagreement':
+                score, bonus, _, aux = js.disagreement_bonus(
+                    wm_params, feat_n, cands, critic_score, w, g,
+                    qc_cfg['chunk_len'], qc_cfg['action_dim'])
+            else:
+                score, bonus, _, aux = js.explore_bonus(
+                    wm_params, feat_n, cands, qs, critic_score, ema, g,
+                    sel_cfg['beta'], sel_cfg['nu_cap'],
+                    qc_cfg['chunk_len'], qc_cfg['action_dim'])
             idx = jnp.argmax(score)
             bonus_mean = bonus.mean()
         else:
@@ -188,8 +193,8 @@ def make_select_fn(qc_cfg, sel_cfg):
         aux['d_ref'] = ema
         return idx, crit_idx, cands[idx], bonus_mean, aux
 
-    return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, 0, 0, None)),
-                   static_argnums=6)
+    return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, 0, 0, 0, None)),
+                   static_argnums=7)
 
 
 # ------------------------------------------------------------- checkpoints

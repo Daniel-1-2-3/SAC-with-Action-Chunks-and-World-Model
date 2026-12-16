@@ -59,7 +59,7 @@ def run_seeds(seeds, config, qc_cfg, wm_cfg, sel_cfg, num_dyn):
             idx, _, take, _, _ = select_fn(stacked['qc'], stacked['wm'],
                                         jnp.asarray(obs), keys,
                                         stacked['ema'], jnp.ones((S,)),
-                                        True)
+                                        jnp.zeros((S,)), True)
             fresh = np.asarray(take).reshape(S, chunk_len, action_dim)
             idx = np.asarray(idx)
             for i in range(S):

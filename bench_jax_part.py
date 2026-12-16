@@ -114,9 +114,10 @@ def main():
             counter['step'] += 1
             emas = stacked['ema']
             gs = jnp.asarray([b.gate for b in bandits], jnp.float32)
-            _idx, _crit_idx, take, _ = select_fn(
+            _idx, _crit_idx, take, _, _ = select_fn(
                 stacked['qc'], stacked['wm'], jnp.asarray(obs),
-                keys(3, counter['step']), emas, gs, True)
+                keys(3, counter['step']), emas, gs,
+                jnp.zeros((S,)), True)
             fresh = np.asarray(take).reshape(S, chunk_len, action_dim)
             for k in range(S):
                 if pos[k] >= chunk_len:

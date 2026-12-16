@@ -7,13 +7,16 @@
 #             env task3 and out_dir /workspace/t3/offline). The offline
 #             phase trains no online data, so wm_online_frac is left at
 #             its 0.0 default here; each branch sets its own value.
-#   stage 2   two 1M-online-step branches from that checkpoint, 6 seeds,
-#             eval every 50k with 50 episodes, BOTH at the fixed method's
-#             defaults (wm_online_frac 0.5, wm_online_min_rows 10000,
-#             controller always -- no flags passed; control's gate is
-#             never consulted for picks):
-#               control
-#               explore    (explore_v1)
+#   stage 2   1M-online-step branches from that checkpoint, 6 seeds,
+#             eval every 50k with 50 episodes:
+#               control, explore    the 10c7f1f method (novelty_mode
+#                   ref_ratio, wm_online_min_rows 10000 -- pinned by flag
+#                   so the script keeps reproducing the t3_control /
+#                   t3_explore_v1 runs as launched from 10c7f1f, now that
+#                   the defaults moved on)
+#               explore_dis         explore_v1 at the NEW defaults
+#                   (novelty_mode disagreement, wm_online_min_rows 0),
+#                   wandb t3dis_explore_v1
 #
 # Dataset: cube-triple-play-singletask-task3-v0 reads the SAME official
 # file as task 4 (run.py:271-272 maps any -singletask-* suffix to
@@ -48,26 +51,30 @@ offline)
   ;;
 branch)
   NAME="$2"
+  RUN=t3
+  OLDMETHOD="--wm_explore.novelty_mode=ref_ratio --wm_explore.wm_online_min_rows=10000"
   case "$NAME" in
-    control) ARM=control    ;;
-    explore) ARM=explore_v1 ;;
-    *) echo "branch name must be one of: control explore"; exit 1 ;;
+    control)     ARM=control;    EXTRA="$OLDMETHOD" ;;
+    explore)     ARM=explore_v1; EXTRA="$OLDMETHOD" ;;
+    explore_dis) ARM=explore_v1; EXTRA=""; RUN=t3dis ;;
+    *) echo "branch name must be one of: control explore explore_dis"; exit 1 ;;
   esac
   test -f $OFFCKPT || { echo "missing $OFFCKPT -- run the offline stage first"; exit 1; }
   nohup $PY train_jax.py --arm=$ARM --seeds=0,1,2,3,4,5 \
     --load=$OFFCKPT \
+    $EXTRA \
     --general.env_name=$T3ENV \
     --general.num_offline_steps=1000000 --general.num_online_steps=1000000 \
     --general.eval_every=50000 --general.eval_episodes=50 \
     --general.save_every=100000 \
     --general.wandb_mode=online --general.wandb_project=seed-task-testing \
-    --general.run_name=t3 --general.upload_checkpoints=True \
+    --general.run_name=$RUN --general.upload_checkpoints=True \
     --general.out_dir=/workspace/t3/$NAME \
     > /workspace/t3/$NAME.log 2>&1 &
   echo "log: /workspace/t3/$NAME.log"
   ;;
 *)
-  echo "usage: $0 offline | branch <control|explore>"
+  echo "usage: $0 offline | branch <control|explore|explore_dis>"
   exit 1
   ;;
 esac

@@ -66,6 +66,35 @@ def explore_bonus(wm_params, feat_n, cands, qs, critic_score, novelty_ema,
     return critic_score + bonus, bonus, nu, aux
 
 
+def disagreement_bonus(wm_params, feat_n, cands, critic_score, w, g,
+                       chunk_len, action_dim):
+    """ novelty_mode 'disagreement': the standard ensemble-disagreement
+        bonus (ICM, Pathak et al. 2017; Disagreement, Pathak et al. 2019;
+        Plan2Explore, Sekar et al. 2020):
+
+            bonus_i = g * w * d_i
+
+        d_i is EXACTLY the ref_ratio mode's path_disagreement (same heads,
+        same imagined path, same reductions); w is the fixed per-seed
+        calibration weight beta * sigma_Q0 / d0, computed once when online
+        training starts and never updated. No d_ref, no '-1', no cap and
+        no sigma_Q in the score, so the bonus can only fade as the heads
+        learn the visited states (which wm_online_frac provides).
+        Returns (score, bonus, d, aux); aux mirrors explore_bonus's keys
+        (log-only), with the ratio/nu fields NaN -- they do not exist in
+        this mode. """
+    n = cands.shape[0]
+    acts = cands.reshape(n, chunk_len, action_dim)
+    z = jn.encode(wm_params, feat_n)
+    d = jwm.path_disagreement(wm_params, z, acts)
+    bonus = g * w * d
+    nan = jnp.full((), jnp.nan)
+    aux = {'sigma_q': critic_score.std(), 'd_mean': d.mean(),
+           'ratio_mean': nan, 'nu_mean': nan, 'nu_max': nan,
+           'nu_frac_active': (d > 0.0).mean(), 'nu_frac_saturated': nan}
+    return critic_score + bonus, bonus, d, aux
+
+
 def select_index(params, wm_params, feat, cand_noise, novelty_ema, g, cfg,
                  collecting=True):
     """ One decision (select :260-306): the executed candidate's index.

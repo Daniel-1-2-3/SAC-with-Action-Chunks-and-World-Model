@@ -99,6 +99,22 @@ defaults:
     # none    nu = 1: critic-doubt-only attribution arm
     novelty: model
     novelty_at: path
+    # How candidate novelty enters the score (JAX engine; the torch
+    # engines implement only ref_ratio and refuse disagreement):
+    #   disagreement  (default) the standard ensemble-disagreement bonus
+    #                 (ICM / Disagreement / Plan2Explore):
+    #                 bonus_i = w * d_i with d_i the raw path disagreement
+    #                 and w = beta * sigma_Q0 / d0 a fixed per-seed weight
+    #                 calibrated ONCE at online start on offline states.
+    #                 No d_ref, no '-1', no cap, no sigma_Q in the score.
+    #   ref_ratio     the previous formula
+    #                 (beta * g * sigma_Q * clamp(d/d_ref - 1, 0, nu_cap)),
+    #                 kept for reproducing old runs: kill1m_explore_v1 ran
+    #                 it via the 6930ce9 defaults, and t3_explore_v1 /
+    #                 kill1m_new_explore_v1 via the 10c7f1f defaults.
+    novelty_mode: disagreement
+    # nu_cap applies to ref_ratio only; under 'disagreement' a non-default
+    # value raises.
     nu_cap: 1.0
     rollout_chunks: 1
     # dynamics heads for the ensemble (constructor override; the shared
@@ -125,7 +141,10 @@ defaults:
     # holds at least this many rows; before that the WM batch is the plain
     # uniform draw. 0 = switch on as soon as one full window exists. JAX
     # engine only (inert at wm_online_frac 0).
-    wm_online_min_rows: 10000
+    # (Old default 10000, commit 10c7f1f: its only purpose was shielding
+    # ref_ratio's d_ref from the first few hundred memorised online rows;
+    # 'disagreement' does not use d_ref. Old runs pass it explicitly.)
+    wm_online_min_rows: 0
     # bandit  per-episode beta in {0, beta}, sliding-window UCB on real
     #         returns (both engines)
     # always  bonus gate = 1 for every collection episode, no bandit; eval
