@@ -109,23 +109,30 @@ defaults:
     # online data (start row uniform over the written online rows; the
     # rest of the batch stays uniform over the whole buffer). ICM-style:
     # the heads train on what the agent visits, so disagreement -- and the
-    # novelty bonus -- fades there. 0.0 = exactly the previous behaviour
-    # (all-uniform). Applies to BOTH arms' world models; JAX engine only
-    # (the torch engines refuse a nonzero value). QC critic/actor sampling
-    # is untouched.
-    wm_online_frac: 0.0
+    # novelty bonus -- fades there. 0.0 = the OLD behaviour (all-uniform).
+    # Applies to BOTH arms' world models; JAX engine only (the torch
+    # engines refuse a nonzero value, so they now need the old-method
+    # flags). QC critic/actor sampling is untouched.
+    #
+    # THE FIXED METHOD (defaults since this commit): wm_online_frac 0.5,
+    # wm_online_min_rows 10000, controller always. The old method stays
+    # selectable by flag for reproducing old runs: the kill1m_* runs under
+    # /workspace/explore_1m (kill1m_control, kill1m_explore_v1) ran
+    # controller bandit / wm_online_frac 0.0 / wm_online_min_rows 0 --
+    # the defaults through commit ff84349.
+    wm_online_frac: 0.5
     # The online share above only switches on once the seed's online buffer
     # holds at least this many rows; before that the WM batch is the plain
     # uniform draw. 0 = switch on as soon as one full window exists. JAX
     # engine only (inert at wm_online_frac 0).
-    wm_online_min_rows: 0
+    wm_online_min_rows: 10000
     # bandit  per-episode beta in {0, beta}, sliding-window UCB on real
     #         returns (both engines)
     # always  bonus gate = 1 for every collection episode, no bandit; eval
     #         stays bonus-off (JAX engine only; the torch engines refuse it)
     # gate    learning-progress gate (torch engines only, kept for
     #         reproducibility; the JAX engine refuses it)
-    controller: bandit
+    controller: always
     bandit_window: 40
     bandit_c: 1.0
     # NOT used by the JAX engine (it refuses a non-default value): the four
