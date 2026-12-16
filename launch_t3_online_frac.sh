@@ -12,6 +12,8 @@
 #               control    wm_online_frac 0.5
 #               explore_v1 wm_online_frac 0.0   (current method)
 #               explore_v1 wm_online_frac 0.25 / 0.5 / 0.75 / 1.0
+#               explore_v1 wm_online_frac 0.5, controller always
+#                          (bonus gate 1 every collection episode)
 #
 # Dataset: cube-triple-play-singletask-task3-v0 reads the SAME official
 # file as task 4 (run.py:271-272 maps any -singletask-* suffix to
@@ -46,19 +48,23 @@ offline)
   ;;
 branch)
   NAME="$2"
+  CTRL=bandit
+  MINROWS=10000
   case "$NAME" in
     control_05)  ARM=control;    FRAC=0.5  ;;
-    explore_00)  ARM=explore_v1; FRAC=0.0  ;;
+    explore_00)  ARM=explore_v1; FRAC=0.0; MINROWS=0 ;;
     explore_25)  ARM=explore_v1; FRAC=0.25 ;;
     explore_50)  ARM=explore_v1; FRAC=0.5  ;;
     explore_75)  ARM=explore_v1; FRAC=0.75 ;;
     explore_100) ARM=explore_v1; FRAC=1.0  ;;
-    *) echo "branch name must be one of: control_05 explore_00 explore_25 explore_50 explore_75 explore_100"; exit 1 ;;
+    explore_50_always) ARM=explore_v1; FRAC=0.5; CTRL=always ;;
+    *) echo "branch name must be one of: control_05 explore_00 explore_25 explore_50 explore_75 explore_100 explore_50_always"; exit 1 ;;
   esac
   test -f $OFFCKPT || { echo "missing $OFFCKPT -- run the offline stage first"; exit 1; }
   nohup $PY train_jax.py --arm=$ARM --seeds=0,1,2,3,4,5 \
     --load=$OFFCKPT \
-    --wm_explore.wm_online_frac=$FRAC \
+    --wm_explore.wm_online_frac=$FRAC --wm_explore.controller=$CTRL \
+    --wm_explore.wm_online_min_rows=$MINROWS \
     --general.env_name=$T3ENV \
     --general.num_offline_steps=1000000 --general.num_online_steps=1000000 \
     --general.eval_every=50000 --general.eval_episodes=50 \
@@ -70,7 +76,7 @@ branch)
   echo "log: /workspace/t3/$NAME.log"
   ;;
 *)
-  echo "usage: $0 offline | branch <control_05|explore_00|explore_25|explore_50|explore_75|explore_100>"
+  echo "usage: $0 offline | branch <control_05|explore_00|explore_25|explore_50|explore_75|explore_100|explore_50_always>"
   exit 1
   ;;
 esac

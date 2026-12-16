@@ -353,8 +353,30 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
                'nu_cap': float(config.wm_explore.nu_cap)}
     select_fn = je.make_select_fn(qc_cfg, sel_cfg)
     e = config.wm_explore
-    bandits = [js.EpisodeBandit(int(e.bandit_window), float(e.bandit_c))
-               for _ in seeds]
+    # Keys the JAX engine does NOT implement: refuse a non-default value
+    # instead of silently ignoring it (the torch engines' progress-gate
+    # controller and use_rel_unc scaling were never ported).
+    for k, cast, default in (('progress_gate', bool, True),
+                             ('progress_window', int, 20),
+                             ('progress_tau', float, 0.2),
+                             ('use_rel_unc', bool, False)):
+        if cast(getattr(e, k)) != default:
+            raise ValueError(
+                f'wm_explore.{k} is not used by the JAX engine; only the '
+                f'default {default!r} is accepted (got {getattr(e, k)!r})')
+    controller = str(e.controller)
+    if controller == 'bandit':
+        bandits = [js.EpisodeBandit(int(e.bandit_window),
+                                    float(e.bandit_c)) for _ in seeds]
+    elif controller == 'always':
+        # Bonus gate 1 for every collection episode; no bandit is created,
+        # consulted or updated. Eval stays bonus-off (collecting=False
+        # never reads the gate).
+        bandits = [js.AlwaysOn() for _ in seeds]
+    else:
+        raise ValueError(
+            f"wm_explore.controller={controller!r}: the JAX engine "
+            f"implements 'bandit' and 'always'")
     gens = [np.random.default_rng(int(s)) for s in seeds]
     # wm_explore.wm_online_frac: share of each WORLD-MODEL window batch
     # forced onto this seed's online data. The online start rows come from
@@ -363,6 +385,8 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
     # QC draw stays bitwise unchanged (see replay.wm_starts).
     wm_online_frac = float(config.wm_explore.wm_online_frac)
     assert 0.0 <= wm_online_frac <= 1.0, wm_online_frac
+    wm_online_min_rows = int(config.wm_explore.wm_online_min_rows)
+    assert wm_online_min_rows >= 0, wm_online_min_rows
     wm_gens = [np.random.default_rng(1_000_000_007 + int(s)) for s in seeds]
 
     eval_csvs = [SeedCSV(out_dir / f'seed{s}' / 'eval_log.csv',
@@ -411,7 +435,8 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
         if step_index % int(t.train_every) == 0:
             ring, on_starts = replay.wm_starts(int(t.batch_size),
                                                int(t.horizon), gens,
-                                               wm_gens, wm_online_frac)
+                                               wm_gens, wm_online_frac,
+                                               wm_online_min_rows)
             wb = (replay.gather_windows(ring) if on_starts is None
                   else replay.gather_windows_mixed(ring, on_starts))
             keys = jnp.stack([train_step_key(2, int(s),
@@ -587,10 +612,14 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
     def save(tag):
         extra = {'arm': arm_name, 'seeds': list(map(int, seeds)),
                  'n_updates': n_updates,
-                 'gen_states': [g.bit_generator.state for g in gens],
-                 'bandits': [{'pulls': b.pulls, 'arm': b.arm}
-                             for b in bandits],
-                 'replay_n_added': replay.n_added}
+                 'gen_states': [g.bit_generator.state for g in gens]}
+        if controller == 'bandit':
+            # Key inserted HERE so bandit-mode pickles stay byte-identical
+            # to earlier checkpoints; under 'always' there is no bandit
+            # state and the key is absent.
+            extra['bandits'] = [{'pulls': b.pulls, 'arm': b.arm}
+                                for b in bandits]
+        extra['replay_n_added'] = replay.n_added
         if wm_online_frac > 0.0:
             # Optional key: at 0.0 the dedicated WM-online generators are
             # never drawn from (their fresh init is exact on load), and
@@ -638,9 +667,14 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
         # (n_added == 0 throughout the offline phase).
         for g, st in zip(wm_gens, extra.get('wm_gen_states', [])):
             g.bit_generator.state = st
-        for b, bs in zip(bandits, extra['bandits']):
-            b.pulls = list(bs['pulls'])
-            b.arm = int(bs['arm'])
+        if controller == 'bandit':
+            # A checkpoint written under 'always' has no bandit state;
+            # fresh bandits are exact (branching asserts replay_n_added
+            # == 0, so no episode was ever reported). Under 'always' any
+            # stored bandit state is ignored.
+            for b, bs in zip(bandits, extra.get('bandits', [])):
+                b.pulls = list(bs['pulls'])
+                b.arm = int(bs['arm'])
         print(f'branched from {load_ckpt} at {n_updates} update steps')
 
     # ------------------------------------------------------------ offline

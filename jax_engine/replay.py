@@ -160,7 +160,8 @@ class SeedBatchedReplay:
         return np.stack([rng.integers(0, hi, size=batch_size)
                          for rng in rngs])
 
-    def wm_starts(self, batch_size, span, rngs, wm_rngs, online_frac):
+    def wm_starts(self, batch_size, span, rngs, wm_rngs, online_frac,
+                  min_rows=0):
         """ Start indices for the WORLD MODEL's windows
             (wm_explore.wm_online_frac). Always draws the full uniform
             batch from `rngs` with the exact call starts() makes, so the
@@ -175,11 +176,17 @@ class SeedBatchedReplay:
             an episode boundary are masked by the gather exactly like
             ring windows, never rejected.
 
+            min_rows (wm_explore.wm_online_min_rows): the online share
+            only switches on once n_added >= min_rows; below it the batch
+            is the plain uniform draw (the shared stream advances
+            identically either way). 0 = switch on as soon as one full
+            window exists.
+
             Returns (ring_starts, online_starts):
               online_starts None  -> ring_starts is the full (S, B) batch
-                                     (online_frac 0, n_on 0, or fewer than
-                                     span online rows yet: today's exact
-                                     path);
+                                     (online_frac 0, n_on 0, fewer than
+                                     span online rows yet, or n_added <
+                                     min_rows: today's exact path);
               otherwise           -> ring_starts (S, B - n_on) uniform ring
                                      addresses, online_starts (S, n_on)
                                      online-buffer row indices, gathered by
@@ -198,7 +205,8 @@ class SeedBatchedReplay:
         assert self.chunk_len <= span, (self.chunk_len, span)
         n_on = round(batch_size * float(online_frac))
         idx0 = self.offline_size % self.capacity
-        if n_on == 0 or self.n_added < span:
+        if n_on == 0 or self.n_added < span \
+                or self.n_added < int(min_rows):
             t = np.mod(uni - idx0, self.capacity)
             self.last_wm_online_frac = (t < self.n_added).mean(axis=1)
             return uni, None

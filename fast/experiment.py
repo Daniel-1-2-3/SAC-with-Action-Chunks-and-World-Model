@@ -125,6 +125,11 @@ def run(config, arm_cls):
         raise NotImplementedError(
             'wm_explore.wm_online_frac is implemented only in the JAX '
             'engine (train_jax.py); this engine would silently ignore it')
+    if str(config.wm_explore.controller) not in ('bandit', 'gate'):
+        raise NotImplementedError(
+            f"wm_explore.controller={config.wm_explore.controller!r}: this "
+            f"engine implements 'bandit' and 'gate'; 'always' exists only "
+            f"in the JAX engine (train_jax.py)")
     general = config.general
     chunk = config.chunk
     engine = config.engine

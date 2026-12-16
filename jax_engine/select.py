@@ -86,11 +86,29 @@ def select_index(params, wm_params, feat, cand_noise, novelty_ema, g, cfg,
     return jnp.argmax(critic_score), cands
 
 
+class AlwaysOn:
+    """ controller 'always': the bonus gate is 1 for EVERY collection
+        episode -- no bandit exists, nothing is consulted or updated, and
+        eval stays bonus-off exactly as before (the eval path never reads
+        the gate). Same surface as EpisodeBandit where the loop touches
+        it, so episodes.csv keeps its beta_active column (always 1.0). """
+
+    gate = 1.0
+
+    def begin_episode(self):
+        pass
+
+    def report_episode_return(self, ep_return):
+        pass
+
+
 class EpisodeBandit:
     """ The episode-level explore/exploit bandit (controller 'bandit'),
         verbatim from chunk_selector.py: report_episode_return :132-134,
         begin_episode :181-200, gate :212-213. Host-side state, one per
-        seed; numpy only. """
+        seed; numpy only -- and RNG-free: begin_episode is a deterministic
+        UCB rule (ties take arm 1), so the bandit never consumes any
+        random stream. """
 
     def __init__(self, window, c):
         self.window = int(window)

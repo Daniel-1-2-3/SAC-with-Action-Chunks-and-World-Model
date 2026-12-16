@@ -114,12 +114,23 @@ defaults:
     # (the torch engines refuse a nonzero value). QC critic/actor sampling
     # is untouched.
     wm_online_frac: 0.0
+    # The online share above only switches on once the seed's online buffer
+    # holds at least this many rows; before that the WM batch is the plain
+    # uniform draw. 0 = switch on as soon as one full window exists. JAX
+    # engine only (inert at wm_online_frac 0).
+    wm_online_min_rows: 0
     # bandit  per-episode beta in {0, beta}, sliding-window UCB on real
-    #         returns
-    # gate    learning-progress gate (kept for reproducibility)
+    #         returns (both engines)
+    # always  bonus gate = 1 for every collection episode, no bandit; eval
+    #         stays bonus-off (JAX engine only; the torch engines refuse it)
+    # gate    learning-progress gate (torch engines only, kept for
+    #         reproducibility; the JAX engine refuses it)
     controller: bandit
     bandit_window: 40
     bandit_c: 1.0
+    # NOT used by the JAX engine (it refuses a non-default value): the four
+    # keys below configure only the torch engines' 'gate' controller and
+    # their use_rel_unc bonus scaling.
     progress_gate: True
     progress_window: 20
     progress_tau: 0.2

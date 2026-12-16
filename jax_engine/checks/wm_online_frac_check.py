@@ -124,6 +124,23 @@ def main():
     print(f'3b. frac 1.0: ring part empty, full online batch gathered '
           f'({out["obs"].shape}): {t3c}')
 
+    # 3c: wm_online_min_rows gates the switch-on; the shared stream
+    # advances identically either side of the threshold.
+    g1, wg1 = gens()
+    g2, wg2 = gens()
+    r_lo, on_lo = buf.wm_starts(B, H, g1, wg1, 0.5,
+                                min_rows=buf.n_added + 1)   # below thr
+    r_hi, on_hi = buf.wm_starts(B, H, g2, wg2, 0.5,
+                                min_rows=buf.n_added)       # at thr
+    t3d = (on_lo is None and r_lo.shape == (2, B)
+           and on_hi is not None
+           and np.array_equal(r_lo[:, round(B * 0.5):], r_hi)
+           and all(a.bit_generator.state == b.bit_generator.state
+                   for a, b in zip(g1, g2)))
+    ok &= t3d
+    print(f'3c. min_rows gate: uniform below threshold, split at it, '
+          f'shared stream identical: {t3d}')
+
     # 4: bounds + assert counter.
     n_on = round(B * 0.5)
     max_start = buf.n_added - H
