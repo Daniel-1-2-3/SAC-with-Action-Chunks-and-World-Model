@@ -37,6 +37,23 @@ def score_candidates(params, feat, cand_noise, q_agg='mean'):
     return cands, qs, critic_score
 
 
+def score_candidates_bc(params, feat, cand_noise, q_agg='mean',
+                        flow_steps=10):
+    """ The qc arm's candidates (official sample_actions, actor_type
+        'best-of-n', acfql.py:180-196; the torch selector's
+        candidate_source 'bc'): n chunks from the BC flow policy (noise ->
+        Euler flow_steps -> clip, inside flow_actions), scored by the
+        online critic exactly as score_candidates scores actor samples.
+        Same return shape. """
+    n = cand_noise.shape[0]
+    feat_n = jnp.broadcast_to(feat.reshape(1, -1), (n, feat.shape[-1]))
+    cands = jqc.flow_actions_flax(params['actor_bc_flow'], feat_n,
+                                  cand_noise, flow_steps)
+    qs = jn.critic_apply_flax(params['critic'], feat_n, cands)
+    critic_score = jqc.agg(qs, q_agg).squeeze(-1)
+    return cands, qs, critic_score
+
+
 def explore_bonus(wm_params, feat_n, cands, qs, critic_score, novelty_ema,
                   g, beta, nu_cap, chunk_len, action_dim):
     """ _select_uncertainty_scaled's scoring (:349-369) for bonus_scale

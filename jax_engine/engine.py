@@ -148,6 +148,45 @@ def make_update_fns(qc_cfg, wm_cfg, track_novelty):
     return (jax.jit(jax.vmap(qc_one)), jax.jit(jax.vmap(wm_one)))
 
 
+def make_qc_bestofn_update_fn(qc_cfg):
+    """ The --arm=qc update (official QC, actor_type 'best-of-n'): same
+        jit/vmap shape as make_update_fns' qc step, but the TD target's
+        next action is the best of chunk.qc_num_samples BC-flow samples at
+        s' (jqc.bestofn_target_values) and the losses are critic + BC flow
+        only (jqc.qc_bestofn_update). No world-model step exists for this
+        arm. Noise layout: target candidates (B, N, chunk_dim) plus the
+        BC flow pair -- drawn from the same per-(seed, step) key the
+        control arm's maker uses, split for this arm's own shapes. """
+    gamma_h = qc_cfg['gamma'] ** qc_cfg['chunk_len']
+    chunk_dim = qc_cfg['action_dim'] * qc_cfg['chunk_len']
+    n = int(qc_cfg['n_samples'])
+
+    def noise_maker(key, batch_size):
+        k1, k2, k3 = jax.random.split(key, 3)
+        return {'target_cands': jax.random.normal(
+                    k1, (batch_size, n, chunk_dim)),
+                'bc_z0': jax.random.normal(k2, (batch_size, chunk_dim)),
+                'bc_t': jax.random.uniform(k3, (batch_size, 1))}
+
+    def qc_one(state, batch, key):
+        noise = noise_maker(key, batch['obs'].shape[0])
+        target_q = jqc.bestofn_target_values(
+            state['qc'], batch['next_obs'], batch['chunk_reward'],
+            batch['chunk_mask'], gamma_h, noise['target_cands'],
+            qc_cfg['flow_steps'], qc_cfg['q_agg'])
+        new_qc, new_opt, parts = jqc.qc_bestofn_update(
+            state['qc'], state['opt']['qc'], batch['obs'], batch['chunk'],
+            target_q, batch['valid'], batch['obs'], batch['chunk'],
+            batch['step_valid'], noise, qc_cfg)
+        state = dict(state)
+        state['qc'] = new_qc
+        state['opt'] = dict(state['opt'])
+        state['opt']['qc'] = new_opt
+        return state, parts
+
+    return jax.jit(jax.vmap(qc_one))
+
+
 def make_select_fn(qc_cfg, sel_cfg):
     """ Jitted, vmapped decision: per seed, n candidates from the one-step
         actor at the seed's state, critic best-of-n plus (explore arm,
@@ -165,8 +204,17 @@ def make_select_fn(qc_cfg, sel_cfg):
 
     def one(qc_params, wm_params, state, key, ema, g, w, collecting):
         cand_noise = jax.random.normal(key, (n, chunk_dim))
-        cands, qs, critic_score = js.score_candidates(
-            qc_params, state, cand_noise, qc_cfg['q_agg'])
+        if sel_cfg.get('candidate_source', 'actor') == 'bc':
+            # --arm=qc: candidates are BC-flow samples (the official
+            # best-of-n policy, acfql.py:180-196), not one-step actor
+            # samples. Python-level branch: the 'actor' arms trace the
+            # exact code they always did.
+            cands, qs, critic_score = js.score_candidates_bc(
+                qc_params, state, cand_noise, qc_cfg['q_agg'],
+                qc_cfg['flow_steps'])
+        else:
+            cands, qs, critic_score = js.score_candidates(
+                qc_params, state, cand_noise, qc_cfg['q_agg'])
         crit_idx = jnp.argmax(critic_score)
         if sel_cfg['beta'] > 0.0 and collecting:
             feat_n = jnp.broadcast_to(state.reshape(1, -1),

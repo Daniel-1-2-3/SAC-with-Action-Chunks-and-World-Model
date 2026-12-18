@@ -1,5 +1,6 @@
-""" JAX engine entry point: SQC control / explore_v1 with seeds batched in
-    one process. Usage (inside the JAX venv):
+""" JAX engine entry point: SQC control / explore_v1 / qc (official
+    best-of-n QC) with seeds batched in one process. Usage (inside the JAX
+    venv):
 
         /workspace/jax_venv/bin/python train_jax.py \
             --arm=control --seeds=0,1,2,3,4,5 \

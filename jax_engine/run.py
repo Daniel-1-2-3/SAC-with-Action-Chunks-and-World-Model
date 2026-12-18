@@ -44,6 +44,16 @@ OFFICIAL_HASHES = {
         '4e09a9f5ba7eaba59350dbef7e85887b9a2746490c69eaa83af34a3f9029202b',
     'cube-triple-play-v0-val.npz':
         'bd6cb3817fc464d7afc50bd90d766f353bc5b8d097579c70afe680a9aa0404a6',
+    # hard2 tasks, downloaded from the official OGBench server
+    # (rail.eecs.berkeley.edu) on 2026-12-18 and hashed locally:
+    'puzzle-4x4-play-v0.npz':
+        '396a029c4c347498eed3e21cd85f99c72c56f786e84c29787715808f27cdfe8a',
+    'puzzle-4x4-play-v0-val.npz':
+        '472324d739ed9d029600fd112738d2602b15a7a3039d03ce91265b65c5943d4d',
+    'cube-quadruple-play-v0.npz':
+        '31053b04f5adbedaf9a5abef467057b2c216b0b3f8664cf3137b9891ee32a6ed',
+    'cube-quadruple-play-v0-val.npz':
+        '96ae20f4c7ffe673520c69f2c0339a746f7eac019bb15a92f2898fb8e1785d1d',
 }
 
 EVAL_CSV_FIELDS = [
@@ -249,7 +259,8 @@ def cfgs_from_config(config, action_dim):
               'critic_target_tau': float(c.critic_target_tau),
               'hidden_dim': int(c.hidden_dim),
               'num_layers': int(c.num_layers), 'ensemble': int(c.ensemble),
-              'gamma': float(c.gamma)}
+              'gamma': float(c.gamma),
+              'n_samples': int(c.qc_num_samples)}
     wm_cfg = {'gamma': float(c.gamma), 'chunk_len': int(c.chunk_len),
               'q_mode': str(t.q_mode), 'rho': float(t.rho),
               'tau': float(t.tau), 'lr': float(t.lr),
@@ -305,8 +316,11 @@ def hash_gate(general):
 
 def run(config, arm_name, seeds, out_dir, load_ckpt=None,
         resume_offline=False):
-    """ arm_name: 'control' (beta 0) or 'explore_v1' (the recovered Sep 15
-        bonus). seeds: the list of seed numbers batched in this process.
+    """ arm_name: 'control' (beta 0), 'explore_v1' (the recovered Sep 15
+        bonus) or 'qc' (official QC, actor_type 'best-of-n': BC-flow
+        candidates ranked by the online critic for acting and the TD
+        target, critic + BC flow losses only, no distillation, no world
+        model, beta 0). seeds: the seed numbers batched in this process.
         load_ckpt: an OFFLINE checkpoint to branch from -- restores every
         seed's parameters, optimizer states, scale, novelty EMA, replay
         generators and bandit state, skips the offline phase, and runs the
@@ -314,13 +328,14 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
         offline PHASE continues instead, from update n_updates+1 to
         num_offline_steps -- same step indices, same keys, same generator
         draws as an uninterrupted run (the crash-recovery mode). """
-    assert arm_name in ('control', 'explore_v1'), arm_name
+    assert arm_name in ('control', 'explore_v1', 'qc'), arm_name
     general = config.general
     out_dir = pathlib.Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     S = len(seeds)
     chunk_len = int(config.chunk.chunk_len)
-    beta = 0.0 if arm_name == 'control' else float(config.wm_explore.beta)
+    beta = float(config.wm_explore.beta) if arm_name == 'explore_v1' \
+        else 0.0
     num_dyn = int(config.wm_explore.num_dyn)
     print('jax devices:', jax.devices())
     on_gpu = any(d.platform == 'gpu' for d in jax.devices())
@@ -351,6 +366,12 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
                               num_dyn)
     qc_step, wm_step = je.make_update_fns(qc_cfg, wm_cfg,
                                           track_novelty=(beta > 0.0))
+    if arm_name == 'qc':
+        # Official QC (actor_type 'best-of-n'): BC-flow TD target with
+        # best-of-N selection, no distillation, no world model. The maker
+        # above still built the control qc_step; replacing the binding here
+        # keeps the control/explore construction path untouched.
+        qc_step = je.make_qc_bestofn_update_fn(qc_cfg)
     novelty_mode = str(config.wm_explore.novelty_mode)
     if novelty_mode not in ('disagreement', 'ref_ratio'):
         raise ValueError(
@@ -365,6 +386,12 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
     sel_cfg = {'n_candidates': int(config.chunk.select_n), 'beta': beta,
                'nu_cap': float(config.wm_explore.nu_cap),
                'novelty_mode': novelty_mode}
+    if arm_name == 'qc':
+        # Acting = the training policy: N BC-flow samples, online-critic
+        # argmax (acfql.py:180-203). chunk.select_n is not read by this
+        # arm; chunk.qc_num_samples is N for acting AND the TD target.
+        sel_cfg['candidate_source'] = 'bc'
+        sel_cfg['n_candidates'] = int(config.chunk.qc_num_samples)
     select_fn = je.make_select_fn(qc_cfg, sel_cfg)
     e = config.wm_explore
     # Keys the JAX engine does NOT implement: refuse a non-default value
@@ -417,6 +444,11 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
                        ep_fields,
                        {'arm': arm_name, 'seed': int(s)}) for s in seeds]
     eef_slice = tuple(config.chunk.eef_slice)
+    # chunk.eef_slice is an end-effector position, measured on the cube
+    # envs; on any other env (puzzle-*) those observation columns are
+    # something else entirely, so the coherence column is left blank
+    # rather than written with a meaningless number.
+    coh_on = general.env_name.startswith('cube')
     import json
     with open(out_dir / 'run_info.json', 'w') as f:
         json.dump({'arm': arm_name, 'seeds': list(map(int, seeds)),
@@ -424,6 +456,8 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
                    'dataset_hashes': dataset_hashes,
                    'num_online_steps': int(general.num_online_steps),
                    'num_offline_steps': int(general.num_offline_steps),
+                   'chunk_alpha': float(config.chunk.alpha),
+                   'qc_num_samples': int(config.chunk.qc_num_samples),
                    'engine': 'jax'}, f, indent=2)
     start_time = time.time()
     n_updates = 0
@@ -560,7 +594,7 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
               and step_index % int(general.log_every) == 0)
         row = [{} for _ in seeds] if on else None
         t = config.tdmpc
-        if step_index % int(t.train_every) == 0:
+        if arm_name != 'qc' and step_index % int(t.train_every) == 0:
             ring, on_starts = replay.wm_starts(int(t.batch_size),
                                                int(t.horizon), gens,
                                                wm_gens, wm_online_frac,
@@ -661,14 +695,15 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
             pos = chunk_len
             dcount = 0
             while alive.any():
-                for i in range(S):
-                    if alive[i]:
-                        # .copy(): obs[i] is a view that the in-place
-                        # update below mutates; without it every stored
-                        # position ends up equal to the FINAL observation
-                        # and coherence reads exactly 0.
-                        eef[i].append(
-                            obs[i][eef_slice[0]:eef_slice[1]].copy())
+                if coh_on:
+                    for i in range(S):
+                        if alive[i]:
+                            # .copy(): obs[i] is a view that the in-place
+                            # update below mutates; without it every stored
+                            # position ends up equal to the FINAL
+                            # observation and coherence reads exactly 0.
+                            eef[i].append(
+                                obs[i][eef_slice[0]:eef_slice[1]].copy())
                 if pos >= chunk_len:
                     keys = jnp.stack([eval_decision_key(int(s), step, ep,
                                                         dcount)
@@ -694,7 +729,9 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
                 rets[i, ep] = ep_ret[i]
                 succ[i, ep] = float(ep_suc[i])
                 lens[i, ep] = ep_len[i]
-                cohs[i, ep] = temporal_coherence(np.stack(eef[i]), stride=5)
+                if coh_on:
+                    cohs[i, ep] = temporal_coherence(np.stack(eef[i]),
+                                                     stride=5)
         eval_envs.close()
         for i in range(S):
             eval_csvs[i].append(
@@ -702,14 +739,16 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
                 wall_time_s=round(time.time() - start_time, 1),
                 mean_return=round(float(rets[i].mean()), 4),
                 success_rate=round(float(succ[i].mean()), 4),
-                coherence=round(float(cohs[i].mean()), 6),
+                coherence=(round(float(cohs[i].mean()), 6)
+                           if coh_on else ''),
                 mean_episode_len=round(float(lens[i].mean()), 1))
         mirror = {}
         for i in range(S):
             p = f'seed{int(seeds[i])}/eval'
             mirror[f'{p}/success_rate'] = float(succ[i].mean())
             mirror[f'{p}/mean_return'] = float(rets[i].mean())
-            mirror[f'{p}/coherence'] = float(cohs[i].mean())
+            if coh_on:
+                mirror[f'{p}/coherence'] = float(cohs[i].mean())
             mirror[f'{p}/mean_episode_len'] = float(lens[i].mean())
         mirror['eval/mean_success'] = float(succ.mean())
         mirror['eval/mean_return'] = float(rets.mean())
@@ -796,8 +835,22 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
                                  'failed')
         return path
 
+    # control and explore_v1 share one training recipe (their offline
+    # phases are identical at beta 0), so their checkpoints interchange;
+    # the qc arm trains different objectives on the same net shapes, so a
+    # cross-load would silently 'work'. Refuse it loudly instead.
+    ARM_GROUPS = {'control': 'fql', 'explore_v1': 'fql', 'qc': 'qc'}
+
     if load_ckpt is not None:
         loaded, extra = je.load_checkpoint(load_ckpt)
+        ckpt_arm = extra['arm']
+        if ARM_GROUPS.get(ckpt_arm) != ARM_GROUPS[arm_name]:
+            raise ValueError(
+                f'checkpoint {load_ckpt} was trained by arm '
+                f'{ckpt_arm!r}, which --arm={arm_name} cannot load: '
+                f'qc (official best-of-n) checkpoints are only valid '
+                f'for --arm=qc, and control/explore_v1 checkpoints '
+                f'only for those arms')
         assert extra['seeds'] == list(map(int, seeds)), \
             (extra['seeds'], seeds)
         assert extra['replay_n_added'] == 0, \
@@ -890,8 +943,8 @@ def run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
     ep_decisions = np.zeros(S)
     # mean_cand_disagreement is written only for bonus-scoring runs (same
     # rule as the ep_csvs field list in run()).
-    beta_rt = 0.0 if arm_name == 'control' \
-        else float(config.wm_explore.beta)
+    beta_rt = float(config.wm_explore.beta) if arm_name == 'explore_v1' \
+        else 0.0
     for b in bandits:
         b.begin_episode()
 

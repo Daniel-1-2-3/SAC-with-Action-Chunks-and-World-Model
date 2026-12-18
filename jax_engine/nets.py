@@ -142,6 +142,55 @@ def critic_apply(p, feat, chunk):
     return jnp.stack([qc_mlp_apply(m, h) for m in p['members']], axis=0)
 
 
+# -- flax-semantics twins, used ONLY by the official-QC arm (--arm=qc) ----
+# The official repo's networks (qc utils/networks.py MLP) run flax
+# defaults: nn.gelu is the TANH APPROXIMATION (jax.nn.gelu default
+# approximate=True) and nn.LayerNorm's eps is 1e-6. The torch-ported
+# engines use exact erf GELU and eps 1e-5. The qc arm is the official
+# agent, so its forward passes carry the official numerics; no torch-
+# ported path calls these.
+
+FLAX_LN_EPS = 1e-6
+
+
+def gelu_flax(x):
+    return jax.nn.gelu(x, approximate=True)
+
+
+def layer_norm_flax(x, g, b):
+    """ flax nn.LayerNorm defaults, mirrored operation for operation
+        (flax/linen/normalization.py _compute_stats/_normalize):
+        use_fast_variance's var = max(0, E[x^2] - E[x]^2), eps 1e-6, and
+        the scale multiplied into rsqrt BEFORE the elementwise product.
+        Each differs from the torch layer_norm above at float32 rounding,
+        which is exactly what the official-QC equivalence proof bars. """
+    mu = x.mean(-1, keepdims=True)
+    mu2 = (x * x).mean(-1, keepdims=True)
+    var = jnp.maximum(0.0, mu2 - mu * mu)
+    mul = jax.lax.rsqrt(var + FLAX_LN_EPS) * g
+    return (x - mu) * mul + b
+
+
+def qc_mlp_apply_flax(p, x):
+    lns = p['ln']
+    for i, lin_p in enumerate(p['lin'][:-1]):
+        x = gelu_flax(linear(lin_p, x))
+        if lns:
+            x = layer_norm_flax(x, lns[i]['g'], lns[i]['b'])
+    return linear(p['lin'][-1], x)
+
+
+def actor_vf_apply_flax(p, feat, chunk, t=None):
+    parts = [feat, chunk] if t is None else [feat, chunk, t]
+    return qc_mlp_apply_flax(p, jnp.concatenate(parts, axis=-1))
+
+
+def critic_apply_flax(p, feat, chunk):
+    h = jnp.concatenate([feat, chunk], axis=-1)
+    return jnp.stack([qc_mlp_apply_flax(m, h) for m in p['members']],
+                     axis=0)
+
+
 def qc_init_linear(key, in_dim, out_dim, dtype=jnp.float32):
     """ _reference_init (:20-28): Xavier/Glorot-uniform weight, zero bias,
         on EVERY Dense layer, output layers included. """

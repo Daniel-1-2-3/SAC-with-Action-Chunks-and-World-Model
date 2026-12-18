@@ -213,6 +213,12 @@ defaults:
     q_agg: mean
     alpha: 300.0
     flow_steps: 10
+    # --arm=qc (official QC, actor_type 'best-of-n') only: N, the number of
+    # BC-flow samples ranked by the online critic, for acting and for the
+    # TD target's next action alike. 32 = the official default
+    # (qc repo agents/acfql.py:339, config.actor_num_samples). The other
+    # arms never read this key; the qc arm never reads select_n or alpha.
+    qc_num_samples: 32
     # Observation slice holding the end-effector xyz, for eval/coherence.
     # Measured on cube-single and cube-double.
     eef_slice: [12, 15]
