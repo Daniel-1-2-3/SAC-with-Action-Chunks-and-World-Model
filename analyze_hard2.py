@@ -68,6 +68,18 @@ def main(base):
                 n = len(means)
                 per_method[method] = (sum(means) / n, sum(finals) / n,
                                       sum(evers) / n, n)
+        # Per-seed mean eval success, kept for the paired comparisons.
+        seed_means = {}
+        for method in METHODS:
+            seed_means[method] = {}
+            for s in SEEDS:
+                p = base / task / method / f'seed{s}' / 'eval_log.csv'
+                if p.exists():
+                    rows = read_eval(p)
+                    if rows:
+                        succ = [float(r['success_rate']) for r in rows]
+                        seed_means[method][s] = sum(succ) / len(succ)
+
         print(f'\n===== {task}: method table (mean over seeds) =====')
         print(f'{"method":<9} {"seeds":>5} {"mean_eval_succ":>14} '
               f'{"final_succ":>10} {"frac_ever>=0.5":>14}')
@@ -79,6 +91,26 @@ def main(base):
             else:
                 print(f'{method:<9} {"-":>5} {"(no runs found)":>14}')
         print()
+
+        # Paired seed-by-seed comparisons (same seed, same offline data):
+        # explore vs sqc shares the alpha-300 offline checkpoint, so each
+        # seed pair differs only in the online method; sqc vs qcfql also
+        # differs in select_n (and on q3 in alpha/offline phase).
+        for a, b in (('explore', 'sqc'), ('sqc', 'qcfql')):
+            common = sorted(set(seed_means.get(a, {}))
+                            & set(seed_means.get(b, {})))
+            print(f'----- {task}: paired per-seed mean eval success, '
+                  f'{a} vs {b} -----')
+            if not common:
+                print('  (no seed present in both)\n')
+                continue
+            wins = 0
+            for s in common:
+                va, vb = seed_means[a][s], seed_means[b][s]
+                wins += int(va > vb)
+                print(f'  seed{s}: {a} {va:.4f}  {b} {vb:.4f}  '
+                      f'diff {va - vb:+.4f}')
+            print(f'  seeds where {a} > {b}: {wins}/{len(common)}\n')
 
     # ------------------------------------------------ disk (measured)
     ckpts = sorted(base.glob('*/*/engine_*.ckpt')) \
