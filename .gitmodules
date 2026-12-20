@@ -1,3 +1,0 @@
-[submodule "baselines/qc"]
-	path = baselines/qc
-	url = https://github.com/ColinQiyangLi/qc.git
