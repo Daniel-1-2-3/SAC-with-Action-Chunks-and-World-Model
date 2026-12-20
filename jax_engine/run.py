@@ -700,7 +700,8 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
                 # PRE-update params: the split decomposes the same loss
                 # the update minimises (and wparts reports).
                 n_on = 0 if on_starts is None else int(on_starts.shape[-1])
-                diag.on_wm_batch(stacked, wb, n_on, log_step)
+                diag.on_wm_batch(stacked, wb, ring, n_on, replay,
+                                 int(t.horizon), log_step)
             stacked, wparts = wm_step(stacked, wb, keys)
             if on:
                 for k in ('loss_total', 'loss_consistency', 'loss_reward',

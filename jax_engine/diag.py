@@ -361,18 +361,43 @@ class BonusDiag:
             with open(self.dirs[i] / 'probe.jsonl', 'a') as f:
                 f.write(json.dumps(row) + '\n')
 
-    def on_wm_batch(self, stacked, wb, n_on, step):
+    def on_wm_batch(self, stacked, wb, ring_starts, n_on, replay, span,
+                    step):
+        """ Split the batch's consistency/reward losses by each row's
+            ACTUAL origin. Rows [0, n_on) are the forced-online windows.
+            The remaining rows are RING windows over the whole buffer: a
+            ring window is offline iff its whole address range lies inside
+            the offline rows AND none of its slots has been overwritten by
+            the online ring (the same overwrite test replay's
+            last_wm_online_frac uses); every other ring window counts as
+            ring-online (overwritten slots and windows straddling the
+            offline/online boundary included). """
         cons, rew = self._split(stacked['wm'], wb)
         cons = np.asarray(cons, np.float64)
         rew = np.asarray(rew, np.float64)
+        ring = np.asarray(ring_starts)
+        idx0 = replay.offline_size % replay.capacity
+        win = ring[..., None] + np.arange(span)
+        overwritten = (np.mod(win - idx0, replay.capacity)
+                       < replay.n_added).any(-1)
+        ring_off = ((ring + span) <= replay.offline_size) & ~overwritten
+
+        def m(x, mask):
+            return float(x[mask].mean()) if mask.any() else None
+
         for i in range(self.S):
-            row = {'step': step, 'n_online_rows': int(n_on),
-                   'cons_online': (float(cons[i, :n_on].mean())
-                                   if n_on else None),
-                   'cons_offline': float(cons[i, n_on:].mean()),
-                   'rew_online': (float(rew[i, :n_on].mean())
-                                  if n_on else None),
-                   'rew_offline': float(rew[i, n_on:].mean())}
+            off_m = ring_off[i]
+            row = {'step': step, 'n_forced_online': int(n_on),
+                   'n_ring_offline': int(off_m.sum()),
+                   'n_ring_online': int((~off_m).sum()),
+                   'cons_forced_online': (float(cons[i, :n_on].mean())
+                                          if n_on else None),
+                   'cons_ring_offline': m(cons[i, n_on:], off_m),
+                   'cons_ring_online': m(cons[i, n_on:], ~off_m),
+                   'rew_forced_online': (float(rew[i, :n_on].mean())
+                                         if n_on else None),
+                   'rew_ring_offline': m(rew[i, n_on:], off_m),
+                   'rew_ring_online': m(rew[i, n_on:], ~off_m)}
             with open(self.dirs[i] / 'wm_split.jsonl', 'a') as f:
                 f.write(json.dumps(row) + '\n')
 
