@@ -36,6 +36,14 @@ defaults:
     save_every: 10000
     eval_every: 10000
     eval_episodes: 20
+    # Robomimic eval only: episodes per seed rolled concurrently, each in
+    # its own env worker process (robosuite stepping is single-core host
+    # work). Scheduling only -- every episode's reset seed and decision
+    # keys are a fixed function of (seed, eval step, episode index) and
+    # each decision keeps the serial (S,) batch shape, so eval results
+    # are bitwise identical for every value (rm_eval_workers_check).
+    # OGBench runs never read this key.
+    eval_workers: 1
     # The online phase already saves every save_every steps; this adds
     # periodic saves to the OFFLINE phase (the noise test trains offline
     # only). 0 keeps today's behaviour: no periodic offline saves.
