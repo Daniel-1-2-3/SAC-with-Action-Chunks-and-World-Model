@@ -15,7 +15,7 @@ import csv
 import pathlib
 import sys
 
-TASKS = ('p4', 'q3')
+TASKS = ('p4', 'q3', 'q4')
 METHODS = ('qc', 'qcfql', 'sqc', 'explore')
 SEEDS = (0, 1, 2)
 
