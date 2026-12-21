@@ -107,7 +107,7 @@ offline)
       --general.env_name=$ENV --general.dataset_path=$DATA \
       --general.num_offline_steps=1000000 --general.num_online_steps=0 \
       --general.eval_every=100000 --general.eval_episodes=50 \
-      --general.eval_workers=8 \
+      --general.eval_workers=${EVAL_WORKERS:-2} \
       --general.save_every=100000 --general.offline_save_every=100000 \
       --general.wandb_mode=online --general.wandb_project=seed-task-testing \
       --general.run_name=rm_${TASK}_off_${KIND} \
@@ -155,7 +155,7 @@ PYEOF
       --general.env_name=$ENV --general.dataset_path=$DATA \
       --general.num_offline_steps=1000000 --general.num_online_steps=1000000 \
       --general.eval_every=50000 --general.eval_episodes=50 \
-      --general.eval_workers=8 \
+      --general.eval_workers=${EVAL_WORKERS:-2} \
       --general.save_every=100000 \
       --general.wandb_mode=online --general.wandb_project=seed-task-testing \
       --general.run_name=rm_${TASK}_${METHOD} \
