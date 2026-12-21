@@ -46,6 +46,7 @@ cd /workspace/SAC-with-Action-Chunks-and-World-Model
 PY=/workspace/jax_venv_rm/bin/python
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
 export XLA_FLAGS=--xla_gpu_deterministic_ops=true
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 DATA=/workspace/robomimic_data
 OUT=/workspace/robomimic
 SEEDS=0,1,2
