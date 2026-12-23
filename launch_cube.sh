@@ -9,7 +9,7 @@
 #            critic scores during collection; eval is bonus-off)
 #
 # Offline eval every 100k x 50 episodes; online eval every 50k x 50.
-# wandb project seed-task-testing, run names cube_<task>_<method>.
+# wandb project exploration, run names cube_<task>_<method>.
 # Output under /workspace/cube/<task>/.
 #
 # Usage:
@@ -45,7 +45,7 @@ offline() {
       --general.num_offline_steps=1000000 --general.num_online_steps=0 \
       --general.eval_every=100000 --general.eval_episodes=50 \
       --general.save_every=100000 --general.offline_save_every=100000 \
-      --general.wandb_mode=online --general.wandb_project=seed-task-testing \
+      --general.wandb_mode=online --general.wandb_project=exploration \
       --general.run_name=cube_${TASK}_offline \
       --general.out_dir=$DIR \
       > $DIR.log 2>&1
@@ -67,7 +67,7 @@ branch() {
       --general.num_offline_steps=1000000 --general.num_online_steps=1000000 \
       --general.eval_every=50000 --general.eval_episodes=50 \
       --general.save_every=100000 \
-      --general.wandb_mode=online --general.wandb_project=seed-task-testing \
+      --general.wandb_mode=online --general.wandb_project=exploration \
       --general.run_name=cube_${TASK}_${METHOD} \
       --general.out_dir=$DIR \
       > $DIR.log 2>&1
