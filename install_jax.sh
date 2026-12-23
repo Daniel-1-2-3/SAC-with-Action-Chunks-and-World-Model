@@ -5,6 +5,9 @@
 # the PyTorch-vs-JAX equivalence checks can run inside this venv without
 # touching the training env's GPU torch.
 set -e
+# EGL/GL system libraries: env workers run MUJOCO_GL=egl, and dm_control
+# (imported by the OGBench envs) needs libEGL even without rendering.
+apt-get update -qq && apt-get install -y -qq libegl1 libgl1 libglvnd0
 VENV=/workspace/jax_venv
 python -m venv "$VENV"
 "$VENV/bin/pip" install -U pip
