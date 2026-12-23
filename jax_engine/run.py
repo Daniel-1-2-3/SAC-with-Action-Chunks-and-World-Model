@@ -34,7 +34,6 @@ import jax.numpy as jnp
 import numpy as np
 
 from jax_engine import engine as je
-from jax_engine import robomimic_utils as jrm
 from jax_engine import nets as jn
 from jax_engine import replay as jr
 from jax_engine import select as js
@@ -55,15 +54,14 @@ OFFICIAL_HASHES = {
         '31053b04f5adbedaf9a5abef467057b2c216b0b3f8664cf3137b9891ee32a6ed',
     'cube-quadruple-play-v0-val.npz':
         '96ae20f4c7ffe673520c69f2c0339a746f7eac019bb15a92f2898fb8e1785d1d',
-    # robomimic v1.5 low_dim datasets (huggingface.co dataset repo
-    # robomimic/robomimic_datasets, v1.5/<task>/<type>/low_dim_v15.hdf5),
-    # downloaded and hashed 2026-12-20. Keys are the file paths relative
-    # to general.dataset_path (the official ~/.robomimic layout).
-    'transport/mh/low_dim_v15.hdf5':
-        'b54d650e1048b132f160b349b3b36bb9e008ddb4093913700bbee422c6ae4347',
-    'tool_hang/ph/low_dim_v15.hdf5':
-        'c5cb01b119a109a3d4842ca515906e86f1f35a8ee1a333d22b3503c1a513a8f4',
 }
+
+# qc: official QC (best-of-n), no world model. qc_wm: the same QC training
+# plus world-model training, bonus off -- the QC baseline that qc_explore
+# branches against. qc_explore: qc_wm plus the novelty bonus on the N
+# BC-flow candidates' critic scores during collection.
+QC_ARMS = ('qc', 'qc_wm', 'qc_explore')
+EXPLORE_ARMS = ('explore_v1', 'qc_explore')
 
 EVAL_CSV_FIELDS = [
     'arm', 'env', 'seed', 'chunk_len', 'env_step', 'gradient_updates',
@@ -141,41 +139,19 @@ def _env_worker(conn, general_dict, noise_dict, seed, with_dataset):
     general = types.SimpleNamespace(**general_dict)
     noise = types.SimpleNamespace(**noise_dict)
     dataset_folder = general.dataset_path or None
-    if jrm.is_robomimic_env(general.env_name):
-        # Robomimic (ported from the official qc repo): the wrapper's
-        # seed() seeds THIS worker process's global numpy, which drives
-        # its resets. The offline rewards are shifted to the official
-        # training scale (raw {0,1} -> {-1,0}, main.py:123-127) here, so
-        # everything downstream sees the same scale as the official code.
-        env = jrm.make_env(general.env_name, seed=seed,
-                           dataset_root=dataset_folder)
-        if general.seed_from_offline:
-            dataset = jrm.get_dataset(general.env_name,
-                                      dataset_root=dataset_folder)
-            dataset['rewards'] = dataset['rewards'] - 1.0
-        else:
-            dataset = None
-    else:
-        import ogbench
+    import ogbench
 
-        from helpers.ogbench_methods import OGBenchMethods
-        if general.seed_from_offline:
-            env, dataset, _ = OGBenchMethods.load_ogbench(
-                general.env_name, dataset_folder=dataset_folder)
-        else:
-            env = ogbench.make_env_and_datasets(general.env_name,
-                                                env_only=True)
-            dataset = None
-    is_rm = jrm.is_robomimic_env(general.env_name)
+    from helpers.ogbench_methods import OGBenchMethods
+    if general.seed_from_offline:
+        env, dataset, _ = OGBenchMethods.load_ogbench(
+            general.env_name, dataset_folder=dataset_folder)
+    else:
+        env = ogbench.make_env_and_datasets(general.env_name,
+                                            env_only=True)
+        dataset = None
     env = ExecutionNoiseWrapper(env, noise.execution_sigma,
                                 seed + noise.seed_offset)
     env.action_space.seed(seed)
-    if is_rm:
-        # Stage-signal access (log-only): the underlying robosuite env,
-        # through ExecutionNoiseWrapper -> RobomimicLowdimWrapper ->
-        # robomimic EnvRobosuite.
-        rs_env = env.env.env.env
-        rm_task = general.env_name.split('-')[0]
     if with_dataset:
         conn.send({k: np.asarray(v) for k, v in dataset.items()}
                   if dataset is not None else None)
@@ -183,54 +159,17 @@ def _env_worker(conn, general_dict, noise_dict, seed, with_dataset):
         conn.send((env.observation_space.shape[0],
                    env.action_space.shape[0]))
 
-    lid_pos0 = [None]
-
-    def stage_signals():
-        """ Native task-stage booleans plus, for transport, two DERIVED
-            ones (log-only; nothing reads them back).
-              transport: payload_in_target_bin, trash_in_trash_bin
-                         (native, the env's own success pair,
-                         two_arm_transport.py:592-599);
-                         payload_lifted = payload above the table surface
-                         by the env's height_threshold (0.1, :191)
-                         [derived]; lid_removed = lid handle displaced
-                         > 0.15 m from its reset position [derived].
-              tool_hang: _check_frame_assembled, _check_tool_on_frame
-                         (native, tool_hang.py:587-594). """
-        if rm_task == 'transport':
-            tg = rs_env.transport
-            table_z = float(rs_env.table_offsets[0][2])
-            lid = np.asarray(tg.lid_handle_pos)
-            return (float(tg.payload_in_target_bin),
-                    float(tg.trash_in_trash_bin),
-                    float(np.asarray(tg.payload_pos)[2]
-                          > table_z + rs_env.height_threshold),
-                    float(np.linalg.norm(lid - lid_pos0[0]) > 0.15))
-        return (float(rs_env._check_frame_assembled()),
-                float(rs_env._check_tool_on_frame()), 0.0, 0.0)
-
     while True:
         cmd, arg = conn.recv()
         if cmd == 'reset':
-            if is_rm:
-                # The robomimic wrapper ignores gymnasium's seed kwarg;
-                # a seeded reset goes through options (official :241-249).
-                obs, info = env.reset(options={'seed': int(arg)}) \
-                    if arg is not None else env.reset()
-                if rm_task == 'transport':
-                    lid_pos0[0] = np.asarray(
-                        rs_env.transport.lid_handle_pos).copy()
-            else:
-                obs, info = env.reset(seed=arg) if arg is not None \
-                    else env.reset()
+            obs, info = env.reset(seed=arg) if arg is not None \
+                else env.reset()
             conn.send(np.asarray(obs, np.float32))
         elif cmd == 'step':
             next_obs, reward, terminated, truncated, info = env.step(arg)
             out = (np.asarray(next_obs, np.float32), float(reward),
                    bool(terminated), bool(truncated),
                    bool(info.get('success', False)))
-            if is_rm:
-                out = out + (stage_signals(),)
             conn.send(out)
         elif cmd == 'close':
             env.close()
@@ -352,16 +291,10 @@ def hash_gate(general):
         against the official hashes. JAX_ENGINE_ALLOW_UNOFFICIAL_DATA=1
         downgrades the refusal to a loud warning (local smoke only).
         Returns {filename: sha256} of the files it checked. """
-    if jrm.is_robomimic_env(general.env_name):
-        task, dt, _ = general.env_name.split('-')
-        name = f'{task}/{dt}/'
-        base = pathlib.Path(general.dataset_path) if general.dataset_path \
-            else pathlib.Path('~/.robomimic').expanduser()
-    else:
-        name = general.env_name.split('-singletask')[0] + '-v0' \
-            if '-singletask' in general.env_name else general.env_name
-        base = pathlib.Path(general.dataset_path) if general.dataset_path \
-            else pathlib.Path('~/.ogbench/data').expanduser()
+    name = general.env_name.split('-singletask')[0] + '-v0' \
+        if '-singletask' in general.env_name else general.env_name
+    base = pathlib.Path(general.dataset_path) if general.dataset_path \
+        else pathlib.Path('~/.ogbench/data').expanduser()
     checked = 0
     hashes = {}
     for fname, expected in OFFICIAL_HASHES.items():
@@ -405,13 +338,13 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
         offline PHASE continues instead, from update n_updates+1 to
         num_offline_steps -- same step indices, same keys, same generator
         draws as an uninterrupted run (the crash-recovery mode). """
-    assert arm_name in ('control', 'explore_v1', 'qc'), arm_name
+    assert arm_name in ('control', 'explore_v1') + QC_ARMS, arm_name
     general = config.general
     out_dir = pathlib.Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     S = len(seeds)
     chunk_len = int(config.chunk.chunk_len)
-    beta = float(config.wm_explore.beta) if arm_name == 'explore_v1' \
+    beta = float(config.wm_explore.beta) if arm_name in EXPLORE_ARMS \
         else 0.0
     num_dyn = int(config.wm_explore.num_dyn)
     print('jax devices:', jax.devices())
@@ -443,7 +376,7 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
                               num_dyn)
     qc_step, wm_step = je.make_update_fns(qc_cfg, wm_cfg,
                                           track_novelty=(beta > 0.0))
-    if arm_name == 'qc':
+    if arm_name in QC_ARMS:
         # Official QC (actor_type 'best-of-n'): BC-flow TD target with
         # best-of-N selection, no distillation, no world model. The maker
         # above still built the control qc_step; replacing the binding here
@@ -463,7 +396,7 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
     sel_cfg = {'n_candidates': int(config.chunk.select_n), 'beta': beta,
                'nu_cap': float(config.wm_explore.nu_cap),
                'novelty_mode': novelty_mode}
-    if arm_name == 'qc':
+    if arm_name in QC_ARMS:
         # Acting = the training policy: N BC-flow samples, online-critic
         # argmax (acfql.py:180-203). chunk.select_n is not read by this
         # arm; chunk.qc_num_samples is N for acting AND the TD target.
@@ -587,8 +520,14 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
 
         def one_state(qc_p, wm_p, state, key):
             noise = jax.random.normal(key, (n, chunk_dim))
-            cands, _, cs = js.score_candidates(qc_p, state, noise,
-                                               qc_cfg['q_agg'])
+            if sel_cfg.get('candidate_source', 'actor') == 'bc':
+                # qc_explore: the same BC-flow candidates collection scores.
+                cands, _, cs = js.score_candidates_bc(
+                    qc_p, state, noise, qc_cfg['q_agg'],
+                    qc_cfg['flow_steps'])
+            else:
+                cands, _, cs = js.score_candidates(qc_p, state, noise,
+                                                   qc_cfg['q_agg'])
             feat_n = jnp.broadcast_to(state.reshape(1, -1),
                                       (n, state.shape[-1]))
             acts = cands.reshape(n, chunk_len, action_dim)
@@ -855,126 +794,6 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
               f'{[round(float(s_.mean()), 2) for s_ in succ]} | '
               f'{time.time() - start_time:.0f}s', flush=True)
 
-    def run_eval_rm(step):
-        """ Robomimic eval: same protocol quantities as run_eval, with
-            (a) every episode's reset SEEDED by a fixed function of
-                (seed, eval step, episode index) -- the robomimic wrapper
-                ignores gymnasium reset seeds, so unseeded resets would
-                repeat each round from the worker's creation seed; and
-            (b) general.eval_workers (E) episodes per seed rolled
-                CONCURRENTLY in E env-worker slots per seed.
-            E only schedules work: episode (seed, ep) always gets reset
-            seed seed*100003 + step*101 + ep and decision keys
-            eval_decision_key(seed, step, ep, .), and every decision is
-            computed on the same (S,)-shaped batch (one slot across all
-            seeds -- the serial path's exact shape and compiled program),
-            so results are bitwise E-invariant (proof:
-            jax_engine/checks/rm_eval_workers_check). robosuite stepping
-            is single-core host work, so E parallelises the eval's
-            dominant cost. """
-        E = max(1, int(getattr(general, 'eval_workers', 1) or 1))
-        n_ep = int(general.eval_episodes)
-        slot_seeds = [int(s) for s in seeds for _ in range(E)]
-        eval_envs = ParallelEnvs(general, config.noise, slot_seeds)
-        rets = np.zeros((S, n_ep))
-        succ = np.zeros((S, n_ep))
-        lens = np.zeros((S, n_ep))
-        # Per-episode observation checksum (log-only; the eval_workers
-        # invariance proof compares it bitwise across E values).
-        osum = np.zeros((S, n_ep))
-        for r0 in range(0, n_ep, E):
-            k_live = min(E, n_ep - r0)
-            idxs = [i * E + k for i in range(S) for k in range(k_live)]
-            rseeds = [int(seeds[i]) * 100003 + step * 101 + (r0 + k)
-                      for i in range(S) for k in range(k_live)]
-            obs_map = eval_envs.reset_some(idxs, seeds=rseeds)
-            obs = np.zeros((S, k_live, obs_dim), np.float32)
-            for i in range(S):
-                for k in range(k_live):
-                    obs[i, k] = obs_map[i * E + k]
-            alive = np.ones((S, k_live), bool)
-            ep_ret = np.zeros((S, k_live))
-            ep_suc = np.zeros((S, k_live), bool)
-            ep_len = np.zeros((S, k_live), int)
-            chunks = np.zeros((S, k_live, chunk_len, action_dim),
-                              np.float32)
-            pos = np.full(k_live, chunk_len)
-            dcount = np.zeros(k_live, int)
-            while alive.any():
-                for k in range(k_live):
-                    if alive[:, k].any() and pos[k] >= chunk_len:
-                        keys = jnp.stack([
-                            eval_decision_key(int(s), step, r0 + k,
-                                              int(dcount[k]))
-                            for s in seeds])
-                        ch, _, _, _ = decide(obs[:, k], keys,
-                                             collecting=False)
-                        chunks[:, k] = ch
-                        pos[k] = 0
-                        dcount[k] += 1
-                acts = np.zeros((S * E, action_dim), np.float32)
-                alive_flat = np.zeros(S * E, bool)
-                for i in range(S):
-                    for k in range(k_live):
-                        acts[i * E + k] = chunks[i, k, pos[k]]
-                        alive_flat[i * E + k] = alive[i, k]
-                pos += 1
-                outs = eval_envs.step(acts, alive=alive_flat)
-                for i in range(S):
-                    for k in range(k_live):
-                        if not alive[i, k]:
-                            continue
-                        o = outs[i * E + k]
-                        nobs, r, term, trunc, suc = o[0], o[1], o[2], \
-                            o[3], o[4]
-                        obs[i, k] = nobs
-                        osum[i, r0 + k] += float(
-                            np.abs(nobs, dtype=np.float64).sum())
-                        ep_ret[i, k] += r
-                        ep_suc[i, k] |= suc
-                        ep_len[i, k] += 1
-                        if term or trunc:
-                            alive[i, k] = False
-            for i in range(S):
-                for k in range(k_live):
-                    rets[i, r0 + k] = ep_ret[i, k]
-                    succ[i, r0 + k] = float(ep_suc[i, k])
-                    lens[i, r0 + k] = ep_len[i, k]
-        eval_envs.close()
-        if os.environ.get('JAX_ENGINE_DUMP_EVAL'):
-            # Check-only hook: the per-episode eval arrays, for the
-            # eval_workers bitwise-invariance proof.
-            d = pathlib.Path(os.environ['JAX_ENGINE_DUMP_EVAL'])
-            d.mkdir(parents=True, exist_ok=True)
-            np.savez(d / f'eval_{step}.npz', rets=rets, succ=succ,
-                     lens=lens, osum=osum)
-        for i in range(S):
-            eval_csvs[i].append(
-                env_step=step, gradient_updates=n_updates,
-                wall_time_s=round(time.time() - start_time, 1),
-                mean_return=round(float(rets[i].mean()), 4),
-                success_rate=round(float(succ[i].mean()), 4),
-                coherence='',
-                mean_episode_len=round(float(lens[i].mean()), 1))
-        mirror = {}
-        for i in range(S):
-            p = f'seed{int(seeds[i])}/eval'
-            mirror[f'{p}/success_rate'] = float(succ[i].mean())
-            mirror[f'{p}/mean_return'] = float(rets[i].mean())
-            mirror[f'{p}/mean_episode_len'] = float(lens[i].mean())
-        mirror['eval/mean_success'] = float(succ.mean())
-        mirror['eval/mean_return'] = float(rets.mean())
-        wlog(mirror, step)
-        print(f'step {step:7d} | per-seed success '
-              f'{[round(float(s_.mean()), 2) for s_ in succ]} | '
-              f'{time.time() - start_time:.0f}s', flush=True)
-
-    if jrm.is_robomimic_env(general.env_name):
-        # Robomimic always evals through the slot-parallel, per-episode-
-        # seeded path (E=1 is its serial case). OGBench runs keep the
-        # original run_eval byte-for-byte.
-        run_eval = run_eval_rm
-
     use_wandb = general.wandb_mode != 'disabled'
     if use_wandb:
         import wandb
@@ -1057,7 +876,8 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
     # phases are identical at beta 0), so their checkpoints interchange;
     # the qc arm trains different objectives on the same net shapes, so a
     # cross-load would silently 'work'. Refuse it loudly instead.
-    ARM_GROUPS = {'control': 'fql', 'explore_v1': 'fql', 'qc': 'qc'}
+    ARM_GROUPS = {'control': 'fql', 'explore_v1': 'fql', 'qc': 'qc',
+                  'qc_wm': 'qc_wm', 'qc_explore': 'qc_wm'}
 
     if load_ckpt is not None:
         loaded, extra = je.load_checkpoint(load_ckpt)
@@ -1066,9 +886,9 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
             raise ValueError(
                 f'checkpoint {load_ckpt} was trained by arm '
                 f'{ckpt_arm!r}, which --arm={arm_name} cannot load: '
-                f'qc (official best-of-n) checkpoints are only valid '
-                f'for --arm=qc, and control/explore_v1 checkpoints '
-                f'only for those arms')
+                f'qc checkpoints only load into --arm=qc, qc_wm '
+                f'checkpoints into qc_wm/qc_explore, and '
+                f'control/explore_v1 checkpoints into those arms')
         assert extra['seeds'] == list(map(int, seeds)), \
             (extra['seeds'], seeds)
         assert extra['replay_n_added'] == 0, \
@@ -1172,9 +992,8 @@ def run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
     ep_decisions = np.zeros(S)
     # mean_cand_disagreement is written only for bonus-scoring runs (same
     # rule as the ep_csvs field list in run()).
-    beta_rt = float(config.wm_explore.beta) if arm_name == 'explore_v1' \
+    beta_rt = float(config.wm_explore.beta) if arm_name in EXPLORE_ARMS \
         else 0.0
-    rm_reward_shift = jrm.is_robomimic_env(general.env_name)
     # 10k per the brief; the env var is a CHECK-ONLY override so smoke
     # runs can exercise the probe path.
     jdg_probe_every = int(os.environ.get('JAX_ENGINE_DIAG_PROBE_EVERY',
@@ -1248,23 +1067,13 @@ def run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
         terms = np.asarray([o[2] for o in outs])
         truncs = np.asarray([o[3] for o in outs])
         next_obs = np.stack([o[0] for o in outs])
-        if rm_reward_shift:
-            # Official main.py:255-259: every collected robomimic
-            # transition trains on reward - 1.0 ({0,1} -> {-1,0}).
-            # Episode bookkeeping (ep_ret, the episode CSV) keeps the raw
-            # env reward, like the official eval accounting.
-            replay.add_batch(obs, acts, rewards - 1.0, next_obs, terms,
-                             truncs)
-        else:
-            replay.add_batch(obs, acts, rewards, next_obs, terms, truncs)
+        replay.add_batch(obs, acts, rewards, next_obs, terms, truncs)
         ep_ret += rewards
         ep_suc |= np.asarray([o[4] for o in outs])
         done = terms | truncs
         if diag is not None:
-            stages = [o[5] if len(o) > 5 else None for o in outs]
             diag.on_step(stacked_getter(), obs, acts, next_obs, terms,
-                         truncs, stages if stages[0] is not None else None,
-                         offline_steps + global_step + 1)
+                         truncs, None, offline_steps + global_step + 1)
         if done.any():
             idxs = [i for i in range(S) if done[i]]
             for i in idxs:

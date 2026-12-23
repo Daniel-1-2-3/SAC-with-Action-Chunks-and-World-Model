@@ -1,4 +1,4 @@
-""" Proof for analyze_robomimic.load_diag_blocks: a 100k block whose
+""" Proof for analyze_cube.load_diag_blocks: a 100k block whose
     decision rows SPAN TWO SHARDS must aggregate over all its rows (the
     earlier per-shard r.update() kept only the LAST shard's stats).
     Builds a synthetic seed dir with two shards, where block 1 has 2 rows
@@ -16,7 +16,7 @@ import tempfile
 import numpy as np
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
-import analyze_robomimic as ar  # noqa: E402
+import analyze_cube as ar  # noqa: E402
 
 
 def shard(steps, changed, vgu, cs_rows, bv_rows, idx, crit):

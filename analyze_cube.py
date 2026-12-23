@@ -1,69 +1,36 @@
-""" Analysis for the robomimic runs (launch_robomimic.sh): tasks tr/th x
-    4 methods x 3 seeds, 1M offline + 1M online, with the bonus
-    diagnostics on for sqc and explore.
+""" Analysis for the cube runs (launch_cube.sh): per task, method and seed,
+    every eval row, the mean and final eval success; the paired per-seed
+    differences of each exploration version against its own backbone
+    (qc_explore vs qc, explore vs sqc); and, for sqc/explore runs launched
+    with the bonus diagnostics on, the 100k-step diagnostic blocks
+    (fraction of picks changed, value given up, pick rank, bonus spread /
+    sigma_Q, sigma_Q, mean d, prediction error and its correlation with d,
+    probe d / prediction error on the fixed offline vs rolling online sets,
+    the counterfactual pick, the world-model loss split). Everything read
+    from files the runs wrote.
 
-    Prints, per task/method/seed: every eval row; the paired
-    explore-vs-sqc per-seed differences; and, from the diagnostic shards,
-    100k-step blocks of: fraction of picks changed, mean value given up,
-    mean pick rank, bonus spread / sigma_Q, sigma_Q, mean d, mean
-    executed-chunk prediction error and its correlation with d, the probe
-    d / prediction error on the fixed offline vs rolling online sets, and
-    the task-stage signals. Everything read from files the runs wrote.
-
-    --qc-sanity: print the transport offline-qc eval success next to
-    ACH's reported 13+-4 for QC after offline training on transport-MH
-    (ACH paper, Value-Guided Adaptive Action Chunking, arXiv 2605.10044).
-
-    Usage: python analyze_robomimic.py [/workspace/robomimic] [--qc-sanity]
+    Usage: python analyze_cube.py [/workspace/cube]
+    ANALYZE_TASKS=t4,t3 selects tasks (default t4).
 """
 
 import csv
 import glob
 import json
+import os
 import pathlib
 import sys
 
 import numpy as np
 
-TASKS = ('tr', 'th')
-METHODS = ('qc', 'qcfql', 'sqc', 'explore')
+TASKS = tuple(os.environ.get('ANALYZE_TASKS', 't4').split(','))
+METHODS = ('qc', 'qc_explore', 'qcfql', 'sqc', 'explore')
+PAIRS = (('qc_explore', 'qc'), ('explore', 'sqc'))
 SEEDS = (0, 1, 2)
 BLOCK = 100_000
-
-STAGE_NAMES = {
-    'tr': ('payload_in_target_bin', 'trash_in_trash_bin',
-           'payload_lifted[derived]', 'lid_removed[derived]'),
-    'th': ('frame_assembled', 'tool_on_frame', '-', '-'),
-}
-
 
 def read_eval(path):
     with open(path) as f:
         return list(csv.DictReader(f))
-
-
-def qc_sanity(base):
-    p = base / 'tr' / 'offline_qc'
-    print('=== QC sanity: offline success on transport-MH vs ACH (13+-4) ===')
-    found = False
-    for s in SEEDS:
-        f = p / f'seed{s}' / 'eval_log.csv'
-        if not f.exists():
-            print(f'  seed{s}: no eval log yet ({f})')
-            continue
-        rows = read_eval(f)
-        if rows:
-            found = True
-            last = rows[-1]
-            print(f"  seed{s}: final offline eval success "
-                  f"{float(last['success_rate']) * 100:.1f}% at step "
-                  f"{last['env_step']} "
-                  f"(all evals: "
-                  f"{[round(float(r['success_rate']) * 100, 1) for r in rows]})")
-    if found:
-        print('  ACH reports QC at 13+-4 (%) after offline training on '
-              'transport-MH. If the numbers above are far off, stop and '
-              'report before launching branches.')
 
 
 def load_diag_blocks(seed_dir):
@@ -142,15 +109,14 @@ def load_diag_blocks(seed_dir):
     return blocks
 
 
-def main(base, want_sanity):
+def main(base):
     base = pathlib.Path(base)
-    if want_sanity:
-        qc_sanity(base)
-        return 0
     for task in TASKS:
         seed_means = {}
         for method in METHODS:
             seed_means[method] = {}
+            if not (base / task / method).exists():
+                continue
             for s in SEEDS:
                 p = base / task / method / f'seed{s}' / 'eval_log.csv'
                 if not p.exists():
@@ -169,19 +135,21 @@ def main(base, want_sanity):
                 print(f'  mean_eval_success {seed_means[method][s]:.4f}  '
                       f'final {succ[-1]:.4f}')
 
-        print(f'\n----- {task}: paired per-seed mean eval success, '
-              f'explore vs sqc -----')
-        common = sorted(set(seed_means.get('explore', {}))
-                        & set(seed_means.get('sqc', {})))
-        wins = 0
-        for s in common:
-            va = seed_means['explore'][s]
-            vb = seed_means['sqc'][s]
-            wins += int(va > vb)
-            print(f'  seed{s}: explore {va:.4f}  sqc {vb:.4f}  '
-                  f'diff {va - vb:+.4f}')
-        if common:
-            print(f'  seeds where explore > sqc: {wins}/{len(common)}')
+        for ex, bb in PAIRS:
+            common = sorted(set(seed_means.get(ex, {}))
+                            & set(seed_means.get(bb, {})))
+            if not common:
+                continue
+            print(f'\n----- {task}: paired per-seed mean eval success, '
+                  f'{ex} vs {bb} -----')
+            wins = 0
+            for s in common:
+                va = seed_means[ex][s]
+                vb = seed_means[bb][s]
+                wins += int(va > vb)
+                print(f'  seed{s}: {ex} {va:.4f}  {bb} {vb:.4f}  '
+                      f'diff {va - vb:+.4f}')
+            print(f'  seeds where {ex} > {bb}: {wins}/{len(common)}')
 
         for method in ('sqc', 'explore'):
             for s in SEEDS:
@@ -240,19 +208,9 @@ def main(base, want_sanity):
                               f'{smean("rew_forced_online"):.3e} / roff '
                               f'{smean("rew_ring_offline"):.3e} / ron '
                               f'{smean("rew_ring_online"):.3e}')
-                    st = r['stage']
-                    fin = np.isfinite(st).all(axis=1)
-                    if fin.any():
-                        means = st[fin].mean(axis=0)
-                        names = STAGE_NAMES[task]
-                        print('       stages: ' + '  '.join(
-                            f'{n}={v:.3f}' for n, v in zip(names, means)
-                            if n != '-'))
     return 0
 
 
 if __name__ == '__main__':
-    args = [a for a in sys.argv[1:]]
-    want = '--qc-sanity' in args
-    args = [a for a in args if a != '--qc-sanity']
-    sys.exit(main(args[0] if args else '/workspace/robomimic', want))
+    args = sys.argv[1:]
+    sys.exit(main(args[0] if args else '/workspace/cube'))
