@@ -122,22 +122,19 @@ def eval_decision_key(seed, step, ep, dcount):
 # ----------------------------------------------------------- env subprocess
 
 def _env_worker(conn, general_dict, noise_dict, seed, with_dataset):
-    """ Runs in a subprocess: builds the reference env (incl. the noise
-        wrapper pass-through) and serves reset/step. Only the dataset
-        worker loads the offline npz; the rest build env_only.
+    """ Runs in a subprocess: builds the OGBench env and serves reset/step.
+        Only the dataset worker loads the offline npz; the rest build
+        env_only.
 
-        The body below is experiment.build_env (sac_chunked/experiment.py
-        :54-70) VERBATIM, inlined so the worker never imports the
-        experiment module: that import pulls torch (~400 MB per process),
-        and a 6-seed run holds 12 env workers during evals. """
+        noise_dict is unused. It stays in the signature so a run started
+        before the execution-noise wrapper was removed can still spawn its
+        eval workers from this file. """
     os.environ.setdefault('MUJOCO_GL', 'egl')
     import types
 
-    from helpers.execution_noise import ExecutionNoiseWrapper
     general_dict = dict(general_dict)
     general_dict['seed_from_offline'] = bool(with_dataset)
     general = types.SimpleNamespace(**general_dict)
-    noise = types.SimpleNamespace(**noise_dict)
     dataset_folder = general.dataset_path or None
     import ogbench
 
@@ -151,8 +148,6 @@ def _env_worker(conn, general_dict, noise_dict, seed, with_dataset):
         env = ogbench.make_env_and_datasets(general.env_name,
                                             env_only=True)
         dataset = None
-    env = ExecutionNoiseWrapper(env, noise.execution_sigma,
-                                seed + noise.seed_offset)
     env.action_space.seed(seed)
     if with_dataset:
         conn.send({k: np.asarray(v) for k, v in dataset.items()}
@@ -182,19 +177,17 @@ def _env_worker(conn, general_dict, noise_dict, seed, with_dataset):
 class ParallelEnvs:
     """ One subprocess env per seed, stepped in parallel. """
 
-    def __init__(self, general, noise, seeds, with_dataset_from_first=False):
+    def __init__(self, general, seeds, with_dataset_from_first=False):
         ctx = mp.get_context('spawn')
         gd = dict(vars(general)) if not isinstance(general, dict) \
             else dict(general)
-        nd = dict(vars(noise)) if not isinstance(noise, dict) \
-            else dict(noise)
         self.conns, self.procs = [], []
         self.dataset = None
         for i, s in enumerate(seeds):
             parent, child = ctx.Pipe()
             want_ds = with_dataset_from_first and i == 0
             p = ctx.Process(target=_env_worker,
-                            args=(child, gd, nd, int(s), want_ds),
+                            args=(child, gd, None, int(s), want_ds),
                             daemon=True)
             p.start()
             self.conns.append(parent)
@@ -240,6 +233,21 @@ class ParallelEnvs:
                 pass
         for p in self.procs:
             p.join(timeout=10)
+
+
+def temporal_coherence(positions, stride=5):
+    """ QC's action-coherency proxy (their Figure 4, right): mean L2 distance
+        between end-effector positions `stride` steps apart. Jitter and pauses
+        drive it down, committed motion drives it up. Higher is better, and it
+        is the single number that says whether the chunk distribution is
+        actually coherent or just open-loop noise.
+
+        positions: (T, 3) array of end-effector xyz over one episode. """
+    pos = np.asarray(positions, dtype=np.float32)
+    if len(pos) <= stride:
+        return 0.0
+    deltas = pos[stride:] - pos[:-stride]
+    return float(np.linalg.norm(deltas, axis=-1).mean())
 
 
 # ------------------------------------------------------------------ logging
@@ -406,9 +414,8 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
                          'only for local script tests')
     dataset_hashes = hash_gate(general)
 
-    envs = ParallelEnvs(general, config.noise, seeds,
-                        with_dataset_from_first=True)
-    probe = ParallelEnvs(general, config.noise, seeds[:1])
+    envs = ParallelEnvs(general, seeds, with_dataset_from_first=True)
+    probe = ParallelEnvs(general, seeds[:1])
     obs_dim, action_dim = probe.obs_dim, probe.action_dim
     probe.close()
     shards = shard_paths(general) if general.dataset_dir else None
@@ -426,8 +433,7 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
 
     qc_cfg, wm_cfg = cfgs_from_config(config, action_dim)
     offline = jr.prepare_offline(dataset)
-    online_cap = int(general.num_online_steps) + int(general.num_seed_steps) \
-        + 8
+    online_cap = int(general.num_online_steps) + 8
     replay = jr.SeedBatchedReplay(
         offline, S, chunk_len, capacity_cfg=int(config.chunk.replay_capacity),
         online_capacity=online_cap)
@@ -466,17 +472,6 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
         sel_cfg['n_candidates'] = int(config.chunk.qc_num_samples)
     select_fn = je.make_select_fn(qc_cfg, sel_cfg)
     e = config.wm_explore
-    # Keys the JAX engine does NOT implement: refuse a non-default value
-    # instead of silently ignoring it (the torch engines' progress-gate
-    # controller and use_rel_unc scaling were never ported).
-    for k, cast, default in (('progress_gate', bool, True),
-                             ('progress_window', int, 20),
-                             ('progress_tau', float, 0.2),
-                             ('use_rel_unc', bool, False)):
-        if cast(getattr(e, k)) != default:
-            raise ValueError(
-                f'wm_explore.{k} is not used by the JAX engine; only the '
-                f'default {default!r} is accepted (got {getattr(e, k)!r})')
     controller = str(e.controller)
     if controller == 'bandit':
         bandits = [js.EpisodeBandit(int(e.bandit_window),
@@ -783,7 +778,7 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
                 np.asarray(bonus_mean), aux)
 
     def run_eval(step):
-        eval_envs = ParallelEnvs(general, config.noise, seeds)
+        eval_envs = ParallelEnvs(general, seeds)
         n_ep = int(general.eval_episodes)
         rets = np.zeros((S, n_ep))
         succ = np.zeros((S, n_ep))
@@ -838,7 +833,6 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
                     ep_len[i] += 1
                     if term or trunc:
                         alive[i] = False
-            from sac_chunked.chunk_utils import temporal_coherence
             for i in range(S):
                 rets[i, ep] = ep_ret[i]
                 succ[i, ep] = float(ep_suc[i])

@@ -343,14 +343,3 @@ class SeedBatchedReplay:
             self.shared, self.online, jnp.int32(self.n_added),
             jnp.asarray(online_starts, jnp.int32),
             jnp.asarray(ring_starts, jnp.int32))
-
-
-def dataset_sha256_or_die(path, expected):
-    """ The loader gate: print path + sha256, refuse a mismatch. """
-    import hashlib
-    with open(path, 'rb') as f:
-        h = hashlib.sha256(f.read()).hexdigest()
-    print(f'dataset {path} sha256 {h}')
-    if h != expected:
-        raise SystemExit(f'dataset hash mismatch: expected {expected}')
-    return h

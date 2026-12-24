@@ -1,4 +1,4 @@
-# One config for every arm. Each train_*.py reads `defaults`, then dotted
+# One config for every arm. train_jax.py reads `defaults`, then dotted
 # CLI overrides such as --chunk.select_n=16 or --general.run_name=foo.
 #
 # The QC-FQL block (`chunk`) and the latent-model block (`tdmpc`) are SHARED
@@ -16,9 +16,6 @@ defaults:
     out_dir: runs/seed-task-testing/default
     wandb_project: seed-task-testing
     wandb_mode: online          # 'disabled' skips wandb entirely
-    # Latent-model checkpoint to load (model arms only; none in this tree). '' = train from
-    # scratch alongside the policy.
-    model_ckpt: ''
     # Folder holding recollected offline datasets (the noise test). ''
     # keeps the normal OGBench download cache (a null default would make
     # the flag parser reject any string given on the command line). A
@@ -35,12 +32,10 @@ defaults:
     dataset_dir: ''
     num_datasets: 0
     dataset_replace_interval: 1000
-    seed_from_offline: True
     # QC main.py protocol: offline gradient updates on the static dataset,
     # then online interaction. Every number in the QC paper uses this.
     num_offline_steps: 250000
     num_online_steps: 1000000
-    num_seed_steps: 4000        # random actions, only when there is no offline data
     start_training: 5000        # main.py `if i >= FLAGS.start_training`
     log_every: 100
     save_every: 10000
@@ -54,61 +49,9 @@ defaults:
     # artifact per run. Needs wandb enabled; False is today's behaviour.
     upload_checkpoints: False
 
-  # Execution noise (helpers/execution_noise.py): the motors add Gaussian
-  # noise with this standard deviation to every executed action, clipped to
-  # the action bounds. Recorded actions stay the commanded ones, so the
-  # dynamics look random to the agent. 0.0 is an exact pass-through. The
-  # wrapper's generator is seeded with run seed + seed_offset (plus a
-  # per-environment term in the fast engine), never from the agent's,
-  # replay's or environment's streams.
-  noise:
-    execution_sigma: 0.0
-    seed_offset: 20261
-
-  # Evaluation execution mode and the standalone final evaluation
-  # (evaluate_final.py). 'full_chunk' executes a selected chunk to its end
-  # before the next selection (today's behaviour); 'every_step' selects
-  # with the normal combined rule at EVERY step and executes only the first
-  # action. Evaluation only -- training never reads this.
-  eval:
-    execution: full_chunk
-    # evaluate_final.py: episodes, the reset seed of episode e is
-    # reset_seed_base + e (the same in every run, so comparisons pair), the
-    # checkpoint to load and where to write the JSON ('' = next to the
-    # checkpoint, named by the execution mode).
-    final_episodes: 200
-    reset_seed_base: 777000
-    checkpoint: ''
-    out_path: ''
-
-  # Critic-gated chunk switching (evaluation only, evaluate_gated.py).
-  # mode: full_chunk, every_step, gated (uses margin) or distance (uses
-  # weight). reset_offset is added to the reset seeds (0 for test
-  # episodes, 100000 for calibration). record_gaps stores every gap and
-  # chosen-candidate distance at decisions with a plan present
-  # (calibration only; it makes the files big).
-  gate:
-    mode: full_chunk
-    margin: 0.0
-    weight: 0.0
-    episodes: 200
-    reset_offset: 0
-    candidate_seed_base: 90001
-    out_path: ''
-    record_gaps: False
-
-  # The recovered Sep 15 explore arm (train_wm_explore.py, commit 8722bfc;
-  # see EXPLORE_REPORT.md). Values are that commit's defaults, which the
-  # run command used unchanged.
+  # The world-model exploration bonus (explore_v1 and qc_explore arms).
   wm_explore:
     beta: 1.0
-    # spread  v4: bonus = beta * gate * sigma_Q * nu   (gate = bandit arm)
-    # unc     v3: bonus = beta * s_i * nu (per-candidate critic doubt)
-    bonus_scale: spread
-    # model   nu from dynamics-ensemble disagreement (the measured signal)
-    # none    nu = 1: critic-doubt-only attribution arm
-    novelty: model
-    novelty_at: path
     # How candidate novelty enters the score (JAX engine; the torch
     # engines implement only ref_ratio and refuse disagreement):
     #   disagreement  (default) the standard ensemble-disagreement bonus
@@ -126,7 +69,6 @@ defaults:
     # nu_cap applies to ref_ratio only; under 'disagreement' a non-default
     # value raises.
     nu_cap: 1.0
-    rollout_chunks: 1
     # dynamics heads for the ensemble (constructor override; the shared
     # tdmpc.num_dyn stays 1 for every other arm). >= 2 required for
     # novelty=model.
@@ -164,13 +106,6 @@ defaults:
     controller: always
     bandit_window: 40
     bandit_c: 1.0
-    # NOT used by the JAX engine (it refuses a non-default value): the four
-    # keys below configure only the torch engines' 'gate' controller and
-    # their use_rel_unc bonus scaling.
-    progress_gate: True
-    progress_window: 20
-    progress_tau: 0.2
-    use_rel_unc: False
 
   # ---------------------------------------------------------------------
   # QC-FQL, ported from github.com/ColinQiyangLi/qc (agents/acfql.py,
@@ -192,18 +127,10 @@ defaults:
   chunk:
     chunk_len: 5
     # Candidate chunks per decision, drawn from the distilled one-step actor
-    # and picked by the critic (train_combined.py). QC's own best-of-N
+    # and picked by the critic (--arm=control / explore_v1). QC's own best-of-N
     # analysis bounds the KL from the sampling policy by
     # log N - (N-1)/N; the paper used N=32 on cube-*. 1 = plain QC-FQL.
     select_n: 16
-    # Where the select_n candidates come from (train_combined.py):
-    #   actor  the distilled one-step actor, one pass per candidate (the
-    #          earlier behaviour)
-    #   bc     the flow BC policy: noise -> Euler with flow_steps -> clip,
-    #          i.e. QC's own sampler, still picked by the critic.
-    # Training is untouched either way; only what is drawn at a decision.
-    candidate_source: actor
-    utd_ratio: 1
     batch_size: 256
     # main.py FLAGS.buffer_size. Capacity at runtime is
     # max(., dataset_size + 1), the reference's exact rule -- so on cube-
@@ -232,14 +159,10 @@ defaults:
     # Observation slice holding the end-effector xyz, for eval/coherence.
     # Measured on cube-single and cube-double.
     eef_slice: [12, 15]
-    # torch.compile on the actor/critic: the per-step cost is ~400 tiny
-    # kernel launches, so fusing them is the lever. A minute or two at
-    # startup; pure speed change, alters no results.
-    compile_nets: True
 
   # ---------------------------------------------------------------------
   # TD-MPC2 latent model (nicklashansen/tdmpc2, state variant), trained by
-  # a model arm (library only in this tree). Encoder -> latent, dynamics in latent, reward head and
+  # every arm except qc. Encoder -> latent, dynamics in latent, reward head and
   # Q both read the latent. Nothing decodes to observation space.
   # ---------------------------------------------------------------------
   tdmpc:
@@ -249,65 +172,16 @@ defaults:
     batch_size: 256
     # Latent rollout length per update. 5 = chunk_len, so the model is
     # trained on exactly the depth a single-chunk novelty measure consumes
-    # (TD-MPC2's own default is 3). Raise with rollout_chunks if imagining
-    # deeper.
+    # (TD-MPC2's own default is 3).
     horizon: 5
-    # Q ensemble mode:
-    #   step   the reference: Q(z, a_t) with the 1-step TD target (TD-MPC2)
-    #   chunk  Q(z, a_{t:t+chunk_len}) -- the QC critic's own action space --
-    #          trained on the SAME chunk transitions as the critic
-    #          (replay.sample_chunks), target = pooled_chunk_reward +
-    #          gamma^chunk_len * chunk_mask * min two random TARGET heads at
-    #          (z', prior chunk unrolled in latent space). The policy prior
-    #          trains against the chunk Q of its own unrolled chunk.
-    #          arms/tree_explore.py keeps this off; see tdmpc/agent.py
-    #          _chunk_value_loss.
+    # step: Q(z, a_t) with the 1-step TD target (TD-MPC2), the only mode here.
     q_mode: step
-    # How the chunk-Q reduces its OWN bootstrap heads:
-    #   mean  average all heads -- the QC critic's q_agg, so both value
-    #         functions carry the same optimism
-    #   min   TD-MPC2's rule (min of two random target heads). Sits ~0.56 *
-    #         head spread below the mean on every backup; the bootstrap
-    #         amplifies that by 1 / (1 - discount^h) ~ 20x, which measured
-    #         as a -0.5 per-step gap and a -10 to -20 value gap in t4_mve_s0.
-    chunk_boot_agg: mean
-
-    # --- architecture, TD-MPC2 defaults for state observations
-    latent_dim: 512
     mlp_dim: 512
-    # Encoder hidden width (TD-MPC2 enc_dim): enc_layers-1 hidden layers of
-    # this width, then the latent. Narrower than the heads, as in the ref.
-    enc_dim: 256
-    enc_layers: 2
-    # SimNorm group size. The latent is softmaxed in groups of this many,
-    # which keeps it bounded WITHOUT a reconstruction loss -- the reason this
-    # model needs no decoder.
-    simnorm_dim: 8
     num_q: 5
     dropout: 0.01
-    # Dynamics heads. 1 = TD-MPC2.
-    num_dyn: 1
-    # The model's windows are sampled uniformly over the whole buffer, like
-    # the policy's chunks (the tdmpc.online_frac balanced option was
-    # removed 2026-12-14: with the 3M dataset and the reference capacity
-    # rule the online region was always empty, so it was already uniform).
-    # The novelty reference (the explore arm's d_ref), updated inside
-    # every model update:
-    #   step     one-step ensemble disagreement at the first real transition
-    #            of each training window (earlier behaviour). A candidate is
-    #            measured along an imagined path, whose disagreement
-    #            compounds with depth, so the ratio was >1 almost everywhere
-    #            and nu saturated.
-    #   rollout  the same path measure a candidate gets (novelty_at,
-    #            rollout_chunks), over the window's real actions. Like for
-    #            like: a candidate the data would have taken scores ~1.
-    ref_mode: rollout
-    # novelty=reward only: shrink the |d reward / d z| weights toward
-    # uniform, w <- (1 - s) * w + s. 0 = raw weights, 1 = plain mean.
-    reward_weight_shrink: 0.5
     # --- symlog two-hot for BOTH reward and value, matching the Dreamer
     # config this replaced. Both come out in raw units, comparable to the
-    # QC critic's own Q (tdmpc/diagnostics.py).
+    # QC critic's own Q.
     num_bins: 101
     vmin: -10.0
     vmax: 10.0
@@ -322,61 +196,3 @@ defaults:
     value_coef: 0.1
     entropy_coef: 1e-4
     grad_clip_norm: 20.0
-
-    # --- accuracy checks at every eval (tdmpc/diagnostics.py). Offline
-    # against replay windows that contain an above-baseline reward, ZERO env
-    # steps. 0 disables. depth is in chunks; 1 = what a single-chunk novelty
-    # measure consumes.
-    diag_windows: 256
-    diag_depth: 1
-    # Reward above which a diagnostic window counts as "something happened".
-    # -1.0 (the buffer's success threshold) admits only fully-solved steps,
-    # of which cube-triple play has ~2 in 3M, so the hit batch comes back
-    # empty and the hit-gap metrics never log. -3.0 admits any step where a
-    # cube was placed (~8% of steps), which is the contrast these metrics
-    # are for.
-    diag_hit_thresh: -3.0
-
-    # torch.compile on the latent model's update and rollout paths -- the
-    # same launch-bound situation as chunk.compile_nets, ~12k tiny kernels
-    # per update. Pure speed change, alters no results.
-    compile_nets: True
-
-  # ---------------------------------------------------------------------
-  # Per-arm knobs. Each arm differs from its comparison partner ONLY in
-  # its own block.
-  # ---------------------------------------------------------------------
-
-  # train_tree_explore.py and train_tree_switch.py: the combined method plus a
-  # world-model tree at act-time selection during online collection only.
-  # Training, targets and eval are the combined method's.
-  tree:
-    beta: 1.0              # bonus weight; 0 = every decision is the combined method's
-    num_dyn: 4             # dynamics heads for disagreement (>= 2 when beta > 0)
-    depth: 4               # imagined chunks deep; 1 = no tree, only each candidate's own end point (the depth control)
-    beam: 4                # nodes kept per level
-    branch: 4              # proposer chunks per kept node
-    root_bc: 8             # extra flow behaviour-cloning candidates at the root, explore decisions only
-    trust_cap: 2.0         # node trusted while its disagreement <= trust_cap x the real-data reference at its depth
-    reach_cap: 2.0         # bonus <= amount x spread of critic values x reach_cap
-    min_amount: 0.05       # below this explore amount the tree is not grown
-    ref_every: 100         # model updates between trust-reference measurements
-    ref_rate: 0.1          # running-average rate of the trust reference
-    memory_offline: 25000
-    memory_online: 25000
-    memory_refresh_every: 10000
-    memory_k: 5
-    proposer_hidden: 512
-    proposer_lr: 3e-4
-    bandit: True
-    bandit_window: 40
-    bandit_c: 1.0
-
-  # train_tree_switch.py only: explore amount per decision from the critic.
-  switch:
-    signal: both           # both | progress | promise | constant
-    lookback_chunks: 4
-    rank_window: 5000
-    min_history: 500
-    constant_stuck: 0.5    # signal=constant only (the timing control)
-

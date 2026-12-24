@@ -9,8 +9,7 @@
 
     --arm and --seeds and --load are consumed here; everything else goes
     through the shared config loader, so config keys keep their names and
-    meanings. Prints jax.devices() and exits without a GPU; asserts torch
-    in this venv is CPU-only (the jax[cuda12]-clobbers-torch trap).
+    meanings. Prints jax.devices() and exits without a GPU.
 """
 
 import os
@@ -39,15 +38,11 @@ def main(argv):
 
     import jax
     print('jax devices:', jax.devices())
-    import torch
-    print('torch cuda available:', torch.cuda.is_available())
-    assert not torch.cuda.is_available(), \
-        'torch in the JAX venv must be CPU-only'
 
     from jax_engine import run as jrun
-    from sac_chunked import experiment
+    from jax_engine.config import load_config
     folder = pathlib.Path(__file__).resolve().parent
-    config = experiment.load_config(folder, rest)
+    config = load_config(folder, rest)
     out_dir = pathlib.Path(config.general.out_dir)
     print(f'ARM {arm} | seeds {seeds} | out {out_dir}'
           + (f' | {"resume" if resume else "branch"} from {load}'

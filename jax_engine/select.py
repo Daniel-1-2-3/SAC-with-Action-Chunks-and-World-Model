@@ -112,26 +112,6 @@ def disagreement_bonus(wm_params, feat_n, cands, critic_score, w, g,
     return critic_score + bonus, bonus, d, aux
 
 
-def select_index(params, wm_params, feat, cand_noise, novelty_ema, g, cfg,
-                 collecting=True):
-    """ One decision (select :260-306): the executed candidate's index.
-        beta == 0, eval, or collecting=False -> pure critic argmax (the
-        control arm / eval path: bit-identical scoring, no model call).
-        torch.argmax and jnp.argmax both take the FIRST maximum, so ties
-        resolve identically. """
-    cands, qs, critic_score = score_candidates(params, feat, cand_noise,
-                                               cfg['q_agg'])
-    if cfg['beta'] > 0.0 and collecting:
-        n = cands.shape[0]
-        feat_n = jnp.broadcast_to(feat.reshape(1, -1), (n, feat.shape[-1]))
-        score, _, _, _ = explore_bonus(wm_params, feat_n, cands, qs,
-                                    critic_score, novelty_ema, g,
-                                    cfg['beta'], cfg['nu_cap'],
-                                    cfg['chunk_len'], cfg['action_dim'])
-        return jnp.argmax(score), cands
-    return jnp.argmax(critic_score), cands
-
-
 class AlwaysOn:
     """ controller 'always': the bonus gate is 1 for EVERY collection
         episode -- no bandit exists, nothing is consulted or updated, and
