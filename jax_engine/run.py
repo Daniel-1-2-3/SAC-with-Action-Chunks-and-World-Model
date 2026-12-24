@@ -142,10 +142,12 @@ def _env_worker(conn, general_dict, noise_dict, seed, with_dataset):
     import ogbench
 
     from helpers.ogbench_methods import OGBenchMethods
-    if general.seed_from_offline:
+    if general.seed_from_offline and not general.dataset_dir:
         env, dataset, _ = OGBenchMethods.load_ogbench(
             general.env_name, dataset_folder=dataset_folder)
     else:
+        # dataset_dir mode: the main process loads the dataset files
+        # (shard_paths / load_shard in run()).
         env = ogbench.make_env_and_datasets(general.env_name,
                                             env_only=True)
         dataset = None
@@ -286,6 +288,45 @@ def cfgs_from_config(config, action_dim):
     return qc_cfg, wm_cfg
 
 
+def shard_paths(general):
+    """ dataset_dir mode: the dataset files in use, in rotation order --
+        sorted by name, -val files excluded, the first num_datasets (the
+        official QC main.py:86-88 / horizon-reduction rule). """
+    import glob
+    paths = [p for p in sorted(glob.glob(
+        os.path.join(os.path.expanduser(general.dataset_dir), '*.npz')))
+        if not p.endswith('-val.npz')]
+    if int(general.num_datasets):
+        paths = paths[:int(general.num_datasets)]
+    assert paths, f'no dataset files in {general.dataset_dir}'
+    return paths
+
+
+def make_shard_loader(env_name):
+    """ Loads one dataset file exactly as ogbench.make_env_and_datasets
+        builds its TRAIN split for a singletask env (ogbench 1.2.2
+        utils.py: load_dataset with add_info, relabel_dataset with the
+        task's env, info keys removed) -- without the per-file -val
+        file, which training never reads. """
+    import ogbench
+    from ogbench.utils import load_dataset, relabel_dataset
+    splits = env_name.split('-')
+    assert 'singletask' in splits, env_name
+    pos = splits.index('singletask')
+    task_env_name = '-'.join(splits[:pos - 1] + splits[pos:])
+    task_env = ogbench.make_env_and_datasets(env_name, env_only=True)
+
+    def load(path):
+        ds = load_dataset(path, ob_dtype=np.float32,
+                          action_dtype=np.float32, compact_dataset=False,
+                          add_info=True)
+        relabel_dataset(task_env_name, task_env, ds)
+        for k in ('qpos', 'qvel', 'button_states'):
+            ds.pop(k, None)
+        return ds
+    return load
+
+
 def hash_gate(general):
     """ Print path + sha256 of the dataset files in use; refuse a mismatch
         against the official hashes. JAX_ENGINE_ALLOW_UNOFFICIAL_DATA=1
@@ -318,6 +359,17 @@ def hash_gate(general):
                 raise SystemExit(msg)
         hashes[fname] = h
         checked += 1
+    if general.dataset_dir:
+        # No published hashes exist for the 100M-size files: hash and
+        # record every file in use (run_info.json) so a result run's data
+        # is pinned after the fact.
+        import hashlib
+        for path in shard_paths(general):
+            with open(path, 'rb') as f:
+                h = hashlib.sha256(f.read()).hexdigest()
+            print(f'dataset {path} sha256 {h}')
+            hashes[os.path.basename(path)] = h
+        return hashes
     if checked == 0:
         print(f'hash gate: no official hash covers env {general.env_name} '
               f'under {base} -- NOT A RESULT RUN.')
@@ -359,7 +411,17 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
     probe = ParallelEnvs(general, config.noise, seeds[:1])
     obs_dim, action_dim = probe.obs_dim, probe.action_dim
     probe.close()
-    dataset = envs.dataset
+    shards = shard_paths(general) if general.dataset_dir else None
+    if shards:
+        load_shard = make_shard_loader(general.env_name)
+        shard_interval = int(general.dataset_replace_interval)
+        assert shard_interval > 0, 'dataset_dir needs a replace interval'
+        print(f'dataset_dir mode: {len(shards)} files, swapped every '
+              f'{shard_interval} offline steps: '
+              + ', '.join(os.path.basename(p) for p in shards))
+        dataset = load_shard(shards[0])
+    else:
+        dataset = envs.dataset
     assert dataset is not None, 'no offline dataset'
 
     qc_cfg, wm_cfg = cfgs_from_config(config, action_dim)
@@ -613,6 +675,21 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
         _dump_starts_dir = pathlib.Path(
             os.environ['JAX_ENGINE_DUMP_QC_STARTS'])
         _dump_starts_dir.mkdir(parents=True, exist_ok=True)
+
+    cur_shard = [0]
+
+    def use_shard_for_step(step):
+        """ dataset_dir mode: make the offline region hold the file that
+            training step `step` uses, (step // interval) mod num files
+            (official QC main.py:167-176). No-op in single-file mode. """
+        if not shards:
+            return
+        k = (int(step) // shard_interval) % len(shards)
+        if k != cur_shard[0]:
+            replay.replace_offline(jr.prepare_offline(load_shard(shards[k])))
+            cur_shard[0] = k
+            print(f'step {step}: offline data -> '
+                  f'{os.path.basename(shards[k])}', flush=True)
 
     def train_updates(step_index, phase_key, log_step=None):
         """ One loop step's gradient work: wm every train_every, one QC.
@@ -934,6 +1011,7 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
     for i in range(start_i,
                    offline_steps + 1
                    if (load_ckpt is None or resume_offline) else 0):
+        use_shard_for_step(i)
         train_updates(i, phase_key=0, log_step=i)
         if i % int(general.eval_every) == 0:
             run_eval(i)
@@ -945,6 +1023,10 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
         print(f'Offline phase done: {n_updates} update steps')
 
     # ------------------------------------------------------------- online
+    # dataset_dir mode: the online phase keeps the file in use at the last
+    # offline step (official QC builds its online buffer from the last
+    # loaded train_dataset, main.py:205-207); a branch run loads it here.
+    use_shard_for_step(offline_steps)
     if beta > 0.0 and novelty_mode == 'disagreement' \
             and int(general.num_online_steps) > 0 and cal['w'] is None:
         # Once, after any offline phase / checkpoint load and before the

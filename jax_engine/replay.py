@@ -225,7 +225,21 @@ class SeedBatchedReplay:
 
     # ------------------------------------------------------------- gathers
 
-    def _read_impl(self, online, n_added, key, slots):
+    def replace_offline(self, offline):
+        """ Swap the shared offline region for another dataset file of
+            the SAME size (general.dataset_dir rotation, the official QC
+            dataset_replace_interval). Offline phase only: no online row
+            has been written, so the ring cursor and sizes are unchanged.
+            The jitted gathers take the shared arrays as arguments, so the
+            swap needs no recompilation. """
+        n = offline['obs'].shape[0]
+        assert self.n_added == 0, 'replace_offline after online data'
+        assert n == self.offline_size, \
+            (f'dataset file has {n} rows, the buffer was built for '
+             f'{self.offline_size}; rotation needs equal-size files')
+        self.shared = {k: jnp.asarray(v) for k, v in offline.items()}
+
+    def _read_impl(self, shared, online, n_added, key, slots):
         """ slots (S, ...) int32 -> values (S, ..., dim). A slot comes from
             the seed's online buffer iff the write cursor has passed it:
             online step t = (slot - idx0) mod capacity with t < n_added,
@@ -233,7 +247,7 @@ class SeedBatchedReplay:
         idx0 = self.offline_size % self.capacity
         t = jnp.mod(slots - idx0, self.capacity)
         written = t < n_added
-        shared_vals = jnp.take(self.shared[key],
+        shared_vals = jnp.take(shared[key],
                                jnp.clip(slots, 0, self.offline_size - 1),
                                axis=0)
         t_safe = jnp.clip(t, 0, self.online_capacity - 1)
@@ -243,13 +257,14 @@ class SeedBatchedReplay:
             axis=1).reshape(*slots.shape, -1)
         return jnp.where(written[..., None], online_vals, shared_vals)
 
-    def _gather_chunks_impl(self, online, n_added, starts):
+    def _gather_chunks_impl(self, shared, online, n_added, starts):
         """ The jitted READS behind sample_chunks (replay.py:149-170) for
             (S, B) starts; the pooling happens eagerly in gather_chunks
             (see __init__'s comment). """
         h = self.chunk_len
         window = starts[..., None] + jnp.arange(h, dtype=jnp.int32)
-        read = lambda key, s: self._read_impl(online, n_added, key, s)
+        read = lambda key, s: self._read_impl(shared, online, n_added, key,
+                                              s)
         actions = read('action', window)
         S, B = starts.shape
         return {'obs': read('obs', starts),
@@ -259,11 +274,12 @@ class SeedBatchedReplay:
                 'terminals': read('terminal', window)[..., 0],
                 'next_obs': read('next_obs', window[..., -1])}
 
-    def _gather_windows_impl(self, online, n_added, starts):
+    def _gather_windows_impl(self, shared, online, n_added, starts):
         """ _windows (replay.py:174-185) for (S, B) starts. """
         h = self.chunk_len
         window = starts[..., None] + jnp.arange(h, dtype=jnp.int32)
-        read = lambda key, s: self._read_impl(online, n_added, key, s)
+        read = lambda key, s: self._read_impl(shared, online, n_added, key,
+                                              s)
         terminals = read('terminal', window)[..., 0]
         return {'obs': read('obs', window),
                 'next_obs': read('next_obs', window),
@@ -276,7 +292,8 @@ class SeedBatchedReplay:
         """ sample_chunks' outputs (replay.py:149-170): obs (S,B,obs),
             chunk (S,B,H*A), chunk_reward/chunk_mask/valid (S,B,1),
             step_valid (S,B,H), next_obs (S,B,obs). """
-        raw = self._gather_chunks_jit(self.online, jnp.int32(self.n_added),
+        raw = self._gather_chunks_jit(self.shared, self.online,
+                                      jnp.int32(self.n_added),
                                       jnp.asarray(starts, jnp.int32))
         chunk_reward, chunk_mask, valid = pool_chunk(
             raw['rewards'], raw['masks'], raw['terminals'], float(gamma))
@@ -286,11 +303,11 @@ class SeedBatchedReplay:
                 'next_obs': raw['next_obs']}
 
     def gather_windows(self, starts):
-        return self._gather_windows_jit(self.online,
+        return self._gather_windows_jit(self.shared, self.online,
                                         jnp.int32(self.n_added),
                                         jnp.asarray(starts, jnp.int32))
 
-    def _gather_windows_mixed_impl(self, online, n_added, on_starts,
+    def _gather_windows_mixed_impl(self, shared, online, n_added, on_starts,
                                    ring_starts):
         """ Windows for wm_starts' split batch: the first n_on windows
             read this seed's online buffer DIRECTLY by row (an online
@@ -316,13 +333,14 @@ class SeedBatchedReplay:
             # shape is static under jit, so this is a compile-time branch;
             # _read_impl's reshape cannot take a zero-size batch).
             return on_part
-        ring_part = self._gather_windows_impl(online, n_added, ring_starts)
+        ring_part = self._gather_windows_impl(shared, online, n_added,
+                                              ring_starts)
         return {k: jnp.concatenate([on_part[k], ring_part[k]], axis=1)
                 for k in ring_part}
 
     def gather_windows_mixed(self, ring_starts, online_starts):
         return self._gather_windows_mixed_jit(
-            self.online, jnp.int32(self.n_added),
+            self.shared, self.online, jnp.int32(self.n_added),
             jnp.asarray(online_starts, jnp.int32),
             jnp.asarray(ring_starts, jnp.int32))
 

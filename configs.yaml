@@ -25,6 +25,16 @@ defaults:
     # folder must hold the same file names the cache would
     # ({dataset}.npz and {dataset}-val.npz).
     dataset_path: ''
+    # Directory of equal-size OGBench dataset files (the 100M-size sets:
+    # 100 files of 1M transitions). '' = single-file mode above. The
+    # official QC protocol: files sorted by name (-val files excluded),
+    # the first num_datasets used (0 = all), the offline region swapped
+    # to the next file every dataset_replace_interval offline steps
+    # (training step i uses file (i // interval) mod num_datasets); the
+    # online phase keeps the file in use at the end of the offline phase.
+    dataset_dir: ''
+    num_datasets: 0
+    dataset_replace_interval: 1000
     seed_from_offline: True
     # QC main.py protocol: offline gradient updates on the static dataset,
     # then online interaction. Every number in the QC paper uses this.

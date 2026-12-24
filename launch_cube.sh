@@ -1,5 +1,11 @@
 #!/bin/bash
-# QC vs QC + explore on OGBench cube-triple task 4, 3 seeds each.
+# QC vs QC + explore on OGBench cube-triple task 4 (t4) and
+# cube-quadruple tasks 3/4 with the 10M dataset (q3, q4), 3 seeds each.
+#
+# 10M cube-quadruple = the first 10 files (000-009, 1M transitions each)
+# of the official cube-quadruple-play-100m-v0 set, swapped every 1000
+# offline steps as official QC does (general.dataset_dir); the online
+# phase keeps the file in use at the end of the offline phase.
 #
 #   offline  1M offline steps, --arm=qc_wm (official QC best-of-n training
 #            plus world-model training; the bonus is off)
@@ -13,7 +19,7 @@
 # Output under /workspace/cube/<task>/.
 #
 # Usage:
-#   bash launch_cube.sh data
+#   bash launch_cube.sh data t4             # or: data q (both quadruple tasks)
 #   bash launch_cube.sh offline t4
 #   bash launch_cube.sh branch t4 qc        # and: branch t4 qc_explore
 #   bash launch_cube.sh all t4              # all of the above, in order
@@ -31,13 +37,23 @@ export XLA_FLAGS=--xla_gpu_deterministic_ops=true
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 OUT=/workspace/cube
 SEEDS=0,1,2
+QUAD_DIR=/workspace/datasets/cube-quadruple-10m
+QUAD_URL=https://rail.eecs.berkeley.edu/datasets/ogbench/cube-quadruple-play-100m-v0
 
-usage() { echo "usage: $0 data | offline <t4> | branch <t4> <qc|qc_explore> | all <t4> | resume <t4> [wandb_run_id]"; exit 1; }
+usage() { echo "usage: $0 data <t4|q> | offline <task> | branch <task> <qc|qc_explore> | all <task> | resume <task> [wandb_run_id]   (task: t4 q3 q4)"; exit 1; }
 
 env_for() {
     case "$1" in
     t4) echo cube-triple-play-singletask-task4-v0 ;;
+    q3) echo cube-quadruple-play-singletask-task3-v0 ;;
+    q4) echo cube-quadruple-play-singletask-task4-v0 ;;
     *)  usage ;;
+    esac
+}
+
+data_args() {
+    case "$1" in
+    q3|q4) echo "--general.dataset_dir=$QUAD_DIR --general.num_datasets=10 --general.dataset_replace_interval=1000" ;;
     esac
 }
 
@@ -55,7 +71,7 @@ offline() {
         EXTRA="--load=$DIR/engine_latest.ckpt --resume-offline"
     fi
     env $WENV $PY train_jax.py --arm=qc_wm --seeds=$SEEDS $EXTRA \
-      --general.env_name=$ENV \
+      --general.env_name=$ENV $(data_args $TASK) \
       --general.num_offline_steps=1000000 --general.num_online_steps=0 \
       --general.eval_every=100000 --general.eval_episodes=50 \
       --general.save_every=100000 --general.offline_save_every=100000 \
@@ -77,7 +93,7 @@ branch() {
     DIR=$OUT/$TASK/$METHOD
     mkdir -p $DIR
     $PY train_jax.py --arm=$ARM --seeds=$SEEDS --load=$OFFCKPT \
-      --general.env_name=$ENV \
+      --general.env_name=$ENV $(data_args $TASK) \
       --general.num_offline_steps=1000000 --general.num_online_steps=1000000 \
       --general.eval_every=50000 --general.eval_episodes=50 \
       --general.save_every=100000 \
@@ -89,8 +105,22 @@ branch() {
 
 case "${1:-}" in
 data)
-    $PY -c "from helpers.ogbench_methods import OGBenchMethods as O; O.ensure_datasets('$(env_for t4)')"
-    sha256sum ~/.ogbench/data/cube-triple-play-v0.npz ~/.ogbench/data/cube-triple-play-v0-val.npz
+    case "${2:-}" in
+    t4)
+        $PY -c "from helpers.ogbench_methods import OGBenchMethods as O; O.ensure_datasets('$(env_for t4)')"
+        sha256sum ~/.ogbench/data/cube-triple-play-v0.npz ~/.ogbench/data/cube-triple-play-v0-val.npz
+        ;;
+    q)
+        # Training reads only the 10 train files (no -val files).
+        mkdir -p $QUAD_DIR
+        for i in 0 1 2 3 4 5 6 7 8 9; do
+            F=cube-quadruple-play-v0-00$i.npz
+            wget -q -c -O $QUAD_DIR/$F $QUAD_URL/$F
+        done
+        ls -l $QUAD_DIR
+        ;;
+    *)  usage ;;
+    esac
     ;;
 offline)
     offline $2 &
