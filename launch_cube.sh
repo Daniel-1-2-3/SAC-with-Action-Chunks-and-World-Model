@@ -17,6 +17,9 @@
 #   bash launch_cube.sh offline t4
 #   bash launch_cube.sh branch t4 qc        # and: branch t4 qc_explore
 #   bash launch_cube.sh all t4              # all of the above, in order
+#   bash launch_cube.sh resume t4           # after a crash: continue the
+#                                           # offline phase from its last
+#                                           # 100k checkpoint, then the rest
 
 set -e
 cd /workspace/SAC-with-Action-Chunks-and-World-Model
@@ -27,7 +30,7 @@ export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
 OUT=/workspace/cube
 SEEDS=0,1,2
 
-usage() { echo "usage: $0 data | offline <t4> | branch <t4> <qc|qc_explore> | all <t4>"; exit 1; }
+usage() { echo "usage: $0 data | offline <t4> | branch <t4> <qc|qc_explore> | all <t4> | resume <t4>"; exit 1; }
 
 env_for() {
     case "$1" in
@@ -37,10 +40,15 @@ env_for() {
 }
 
 offline() {
-    TASK=$1; ENV=$(env_for $TASK)
+    TASK=$1; RESUME=$2; ENV=$(env_for $TASK)
     DIR=$OUT/$TASK/offline
     mkdir -p $DIR
-    $PY train_jax.py --arm=qc_wm --seeds=$SEEDS \
+    EXTRA=""
+    if [ -n "$RESUME" ]; then
+        test -f $DIR/engine_latest.ckpt || { echo "no $DIR/engine_latest.ckpt to resume from"; exit 1; }
+        EXTRA="--load=$DIR/engine_latest.ckpt --resume-offline"
+    fi
+    $PY train_jax.py --arm=qc_wm --seeds=$SEEDS $EXTRA \
       --general.env_name=$ENV \
       --general.num_offline_steps=1000000 --general.num_online_steps=0 \
       --general.eval_every=100000 --general.eval_episodes=50 \
@@ -48,7 +56,7 @@ offline() {
       --general.wandb_mode=online --general.wandb_project=exploration \
       --general.run_name=cube_${TASK}_offline \
       --general.out_dir=$DIR \
-      > $DIR.log 2>&1
+      >> $DIR.log 2>&1
 }
 
 branch() {
@@ -86,9 +94,9 @@ branch)
     branch $2 $3 &
     echo "branch $2 $3 launched; log: $OUT/$2/$3.log"
     ;;
-all)
+all|resume)
     TASK=$2; env_for $TASK > /dev/null
-    offline $TASK
+    if [ "$1" = resume ]; then offline $TASK resume; else offline $TASK; fi
     test -f $OUT/$TASK/offline/engine_offline.ckpt || { echo "offline failed: see $OUT/$TASK/offline.log"; exit 1; }
     branch $TASK qc &
     branch $TASK qc_explore &
