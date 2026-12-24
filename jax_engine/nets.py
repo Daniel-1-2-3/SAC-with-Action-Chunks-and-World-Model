@@ -11,10 +11,9 @@
       converter (convert.py) does the transpose.
     - EnsembleMLP weights are stored (E, in, out), exactly torch's layout
       (its baddbmm is x @ w + b already).
-    - LayerNorm epsilon is 1e-5 everywhere (torch's default; flax's would
-      be 1e-6 -- a known port trap).
-    - GELU is exact (erf), matching torch nn.GELU's default; jax.nn.gelu
-      defaults to the tanh approximation, so approximate=False is passed.
+    - LayerNorm epsilon: 1e-6 in the QC networks (flax, the official QC
+      code), 1e-5 in the TD-MPC2 networks (torch).
+    - GELU in the QC networks is the tanh approximation (flax's default).
     - Dropout is OFF unless an explicit mask is given: the equivalence
       harness replays torch's masks, training passes keys.
 """
@@ -30,11 +29,6 @@ LN_EPS = 1e-5  # torch nn.LayerNorm / EnsembleMLP default
 # --------------------------------------------------------------------------
 # primitives
 # --------------------------------------------------------------------------
-
-def gelu(x):
-    """ torch nn.GELU() default: the exact erf form. """
-    return jax.nn.gelu(x, approximate=False)
-
 
 def mish(x):
     """ torch F.mish: x * tanh(softplus(x)). """
@@ -119,36 +113,10 @@ def squash(mu, pi, log_pi):
 # build_mlp (:30-43): per hidden layer Dense -> GELU -> LayerNorm(optional),
 # output a plain Dense. Params: {'lin': [linear...], 'ln': [ln...] or []}.
 
-def qc_mlp_apply(p, x):
-    lns = p['ln']
-    for i, lin_p in enumerate(p['lin'][:-1]):
-        x = gelu(linear(lin_p, x))
-        if lns:
-            x = layer_norm(x, lns[i]['g'], lns[i]['b'])
-    return linear(p['lin'][-1], x)
-
-
-def actor_vf_apply(p, feat, chunk, t=None):
-    """ ActorVectorField (:44-60): concat(feat, chunk[, t]) -> mlp. No
-        output squashing; callers clip. """
-    parts = [feat, chunk] if t is None else [feat, chunk, t]
-    return qc_mlp_apply(p, jnp.concatenate(parts, axis=-1))
-
-
-def critic_apply(p, feat, chunk):
-    """ ChunkCritic (:62-74): stack every member's mlp on axis 0,
-        (ensemble, B, 1). """
-    h = jnp.concatenate([feat, chunk], axis=-1)
-    return jnp.stack([qc_mlp_apply(m, h) for m in p['members']], axis=0)
-
-
-# -- flax-semantics twins, used ONLY by the official-QC arm (--arm=qc) ----
 # The official repo's networks (qc utils/networks.py MLP) run flax
 # defaults: nn.gelu is the TANH APPROXIMATION (jax.nn.gelu default
-# approximate=True) and nn.LayerNorm's eps is 1e-6. The torch-ported
-# engines use exact erf GELU and eps 1e-5. The qc arm is the official
-# agent, so its forward passes carry the official numerics; no torch-
-# ported path calls these.
+# approximate=True) and nn.LayerNorm's eps is 1e-6. Every QC / QC-FQL /
+# SQC forward pass uses them; the TD-MPC2 nets below keep torch's.
 
 FLAX_LN_EPS = 1e-6
 
@@ -171,7 +139,7 @@ def layer_norm_flax(x, g, b):
     return (x - mu) * mul + b
 
 
-def qc_mlp_apply_flax(p, x):
+def qc_mlp_apply(p, x):
     lns = p['ln']
     for i, lin_p in enumerate(p['lin'][:-1]):
         x = gelu_flax(linear(lin_p, x))
@@ -180,14 +148,18 @@ def qc_mlp_apply_flax(p, x):
     return linear(p['lin'][-1], x)
 
 
-def actor_vf_apply_flax(p, feat, chunk, t=None):
+def actor_vf_apply(p, feat, chunk, t=None):
+    """ ActorVectorField: concat(feat, chunk[, t]) -> mlp. No output
+        squashing; callers clip. """
     parts = [feat, chunk] if t is None else [feat, chunk, t]
-    return qc_mlp_apply_flax(p, jnp.concatenate(parts, axis=-1))
+    return qc_mlp_apply(p, jnp.concatenate(parts, axis=-1))
 
 
-def critic_apply_flax(p, feat, chunk):
+def critic_apply(p, feat, chunk):
+    """ The critic ensemble, every member's mlp stacked on axis 0:
+        (ensemble, B, 1). """
     h = jnp.concatenate([feat, chunk], axis=-1)
-    return jnp.stack([qc_mlp_apply_flax(m, h) for m in p['members']],
+    return jnp.stack([qc_mlp_apply(m, h) for m in p['members']],
                      axis=0)
 
 

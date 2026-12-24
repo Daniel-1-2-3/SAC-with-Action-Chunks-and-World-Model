@@ -47,9 +47,9 @@ def score_candidates_bc(params, feat, cand_noise, q_agg='mean',
         Same return shape. """
     n = cand_noise.shape[0]
     feat_n = jnp.broadcast_to(feat.reshape(1, -1), (n, feat.shape[-1]))
-    cands = jqc.flow_actions_flax(params['actor_bc_flow'], feat_n,
+    cands = jqc.flow_actions(params['actor_bc_flow'], feat_n,
                                   cand_noise, flow_steps)
-    qs = jn.critic_apply_flax(params['critic'], feat_n, cands)
+    qs = jn.critic_apply(params['critic'], feat_n, cands)
     critic_score = jqc.agg(qs, q_agg).squeeze(-1)
     return cands, qs, critic_score
 
@@ -85,9 +85,12 @@ def explore_bonus(wm_params, feat_n, cands, qs, critic_score, novelty_ema,
 
 def disagreement_bonus(wm_params, feat_n, cands, critic_score, w, g,
                        chunk_len, action_dim):
-    """ novelty_mode 'disagreement': the standard ensemble-disagreement
-        bonus (ICM, Pathak et al. 2017; Disagreement, Pathak et al. 2019;
-        Plan2Explore, Sekar et al. 2020):
+    """ novelty_mode 'disagreement': the ensemble-disagreement novelty signal
+        of Disagreement (Pathak et al. 2019) and Plan2Explore (Sekar et al.
+        2020). Those methods add it to the REWARD and learn from it; here it
+        is added only to the critic score that picks which candidate chunk
+        to execute, so the critic, the actor and the stored rewards never
+        see it:
 
             bonus_i = g * w * d_i
 

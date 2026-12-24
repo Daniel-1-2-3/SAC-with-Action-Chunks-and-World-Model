@@ -15,11 +15,8 @@
     Weights flow OFFICIAL -> ENGINE through a converter (flax kernels are
     (in, out), the engine stores (in, out) too; LayerNorm scale/bias -> g/b).
 
-    Known definitional differences probed separately at the end:
-      - flax nn.gelu defaults to the tanh APPROXIMATION; the engine uses
-        torch's exact erf GELU.
-      - flax nn.LayerNorm eps is 1e-6; the engine uses torch's 1e-5
-        (critic only; the actors have no LayerNorm).
+    Then 30 consecutive full updates for QC and for QC-FQL (SQC's
+    training), and every legal chunk of the replay buffer.
 """
 
 import sys
@@ -35,7 +32,9 @@ import jax.numpy as jnp
 from agents.acfql import ACFQLAgent, get_config
 
 from jax_engine import nets as jn
+from jax_engine import optim
 from jax_engine import qc as jqc
+from jax_engine import replay as jr
 from jax_engine import select as js
 
 OBS, ACT, H, B, N = 46, 5, 5, 16, 32
@@ -94,6 +93,146 @@ def report(name, a, b):
           f'scaled={scaled:.3e} '
           f'(sample a={a.ravel()[0]!r} b={b.ravel()[0]!r})')
     return ad, scaled
+
+
+def check_updates(actor_type, alpha, steps=30, b=256):
+    """ `steps` consecutive FULL updates (losses, Adam, target update) of the
+        official agent and the engine from the same weights on the same
+        batches and noise. best-of-n is QC; distill-ddpg is QC-FQL, SQC's
+        training. Weights are compared through what they compute: the
+        critic, target critic and both flow nets on fixed inputs. """
+    cfg = get_config()
+    cfg.actor_type, cfg.horizon_length, cfg.alpha = actor_type, H, alpha
+    agent = ACFQLAgent.create(0, np.zeros(OBS, np.float32),
+                              np.zeros(ACT, np.float32), cfg)
+    p = convert(agent)
+    opt = {'actor': optim.adam_init({k: p[k] for k in (
+               'actor_bc_flow', 'actor_onestep_flow')}),
+           'critic': optim.adam_init(p['critic'])}
+    c = {'alpha': alpha, 'flow_steps': 10, 'q_agg': 'mean', 'chunk_len': H,
+         'action_dim': ACT, 'lr': 3e-4, 'critic_target_tau': 0.005}
+    qc = actor_type == 'best-of-n'
+    fn = jqc.qc_bestofn_update if qc else jqc.qc_update
+    step = jax.jit(lambda *a: fn(*a, c))
+    r, gamma_h = np.random.default_rng(0), 0.99 ** H
+    for s in range(steps):
+        ends = np.maximum.accumulate(r.random((b, H)) < 0.05, axis=1)
+        valid = np.concatenate([np.ones((b, 1)), 1 - ends[:, :-1]],
+                               1).astype(np.float32)
+        f32 = lambda x: np.asarray(x, np.float32)
+        batch = {'observations': f32(r.standard_normal((b, OBS))),
+                 'actions': f32(r.uniform(-1, 1, (b, H, ACT))),
+                 'next_observations': f32(r.standard_normal((b, H, OBS))),
+                 'rewards': f32(-12 * r.random((b, H))),
+                 'masks': f32(r.random((b, H)) > 0.05), 'valid': valid}
+        # Replay _update / total_loss / critic_loss / actor_loss's splits.
+        _, rng = jax.random.split(agent.rng)
+        _, a_rng, c_rng = jax.random.split(rng, 3)
+        _, t_rng = jax.random.split(c_rng)
+        a_rest, x_rng, u_rng = jax.random.split(a_rng, 3)
+        noise = {'bc_z0': jax.random.normal(x_rng, (b, D)),
+                 'bc_t': jax.random.uniform(u_rng, (b, 1))}
+        nobs, rew, mask = (batch['next_observations'][:, -1],
+                           batch['rewards'][:, -1:], batch['masks'][:, -1:])
+        if qc:
+            target = jqc.bestofn_target_values(
+                p, nobs, rew, mask, gamma_h,
+                jax.random.normal(t_rng, (b, N, D)), 10, 'mean')
+        else:
+            _, d_rng = jax.random.split(a_rest)
+            noise['distill_noise'] = jax.random.normal(d_rng, (b, D))
+            target = jqc.critic_target_values(
+                p, nobs, rew, mask, gamma_h,
+                jax.random.normal(t_rng, (b, D)), 'mean')
+        agent, _ = agent.update(batch)
+        obs, act = batch['observations'], batch['actions'].reshape(b, -1)
+        p, opt, _ = step(p, opt, obs, act, target, valid[:, -1:], obs, act,
+                         valid, noise)
+        if s == 0:
+            one = max(float(jnp.abs(x - y).max()) for x, y in zip(
+                jax.tree.leaves(convert(agent)['critic_target']),
+                jax.tree.leaves(p['critic_target'])))
+    q = convert(agent)
+    x, a = f32(r.standard_normal((b, OBS))), f32(r.uniform(-1, 1, (b, D)))
+    t = f32(r.random((b, 1)))
+    worst = 0.0
+    for name, f in (
+            ('critic', lambda w: jn.critic_apply(w['critic'], x, a)),
+            ('target', lambda w: jn.critic_apply(w['critic_target'], x, a)),
+            ('bc_flow', lambda w: jn.actor_vf_apply(
+                w['actor_bc_flow'], x, a, t)),
+            ('one_step', lambda w: jn.actor_vf_apply(
+                w['actor_onestep_flow'], x, a))):
+        u, v = np.asarray(f(q)), np.asarray(f(p))
+        worst = max(worst, float(np.abs(u - v).max() / np.abs(u).max()))
+    # float32 rounding is ~1e-8 here; a target built from the post-update
+    # critic (one step early) reads 1.5e-6 and fails.
+    ok = worst < 1e-4 and one < 1e-7
+    print(f'{actor_type}: {steps} full updates '
+          f'{"PASS" if ok else "FAIL"}: worst relative output difference '
+          f'{worst:.1e}; target critic after 1 update differs by {one:.1e}')
+    return ok
+
+
+def check_buffer():
+    """ EVERY legal chunk start in the engine's replay against the official
+        ReplayBuffer.sample_sequence, before, during and after online data,
+        for a dataset larger than the capacity (cube-triple 3M/2M), smaller
+        without wrapping (one 1M cube-quadruple file, 1M online) and smaller
+        with wrapping. """
+    from utils.datasets import ReplayBuffer
+    r, g, ok = np.random.default_rng(1), 0.99, True
+    f32 = lambda x: np.asarray(x, np.float32)
+    for n, cap, steps in ((700, 400, 350), (300, 600, 300), (300, 400, 290)):
+        term = np.zeros(n, np.float32)
+        term[22::23] = term[-1] = 1
+        ds = {'observations': f32(r.standard_normal((n, 7))),
+              'actions': f32(r.uniform(-.99, .99, (n, 3))),
+              'next_observations': f32(r.standard_normal((n, 7))),
+              'rewards': f32(-r.integers(0, 4, n)),
+              'masks': f32(r.random(n) > .05), 'terminals': term}
+        off = [ReplayBuffer.create_from_initial_dataset(
+            dict(ds), size=max(cap, n + 1)) for _ in range(2)]
+        eng = jr.SeedBatchedReplay(jr.prepare_offline(ds), 2, H, cap,
+                                   steps + 1)
+        worst, count = 0.0, 0
+        for t in range(steps + 1):
+            if t in (0, 1, 2, 5, 50, 120, steps - 1, steps):
+                ok &= all(o.size == eng.size for o in off)
+                hi = eng.size - H + 1
+                e = eng.gather_chunks(np.stack([np.arange(hi)] * 2), g)
+                for s, o in enumerate(off):
+                    draw = np.random.randint
+                    np.random.randint = lambda m, size: np.arange(m)
+                    b = o.sample_sequence(hi, H, g)
+                    np.random.randint = draw
+                    for u, v in ((b['observations'], e['obs']),
+                                 (b['actions'].reshape(hi, -1), e['chunk']),
+                                 (b['rewards'][:, -1:], e['chunk_reward']),
+                                 (b['masks'][:, -1:], e['chunk_mask']),
+                                 (b['valid'][:, -1:], e['valid']),
+                                 (b['valid'], e['step_valid']),
+                                 (b['next_observations'][:, -1],
+                                  e['next_obs'])):
+                        worst = max(worst, float(np.abs(
+                            np.asarray(u) - np.asarray(v[s])).max()))
+                    count += hi
+            if t == steps:
+                break
+            ob, no = f32(r.standard_normal((2, 2, 7)))
+            ac, rw = f32(r.uniform(-1, 1, (2, 3))), f32(-r.integers(0, 4, 2))
+            te = r.random(2) < .03
+            tr = (r.random(2) < .03) & ~te
+            eng.add_batch(ob, ac, rw, no, te, tr)
+            for s, o in enumerate(off):
+                o.add_transition({
+                    'observations': ob[s], 'actions': ac[s],
+                    'rewards': rw[s], 'terminals': float(te[s] | tr[s]),
+                    'masks': 1.0 - te[s], 'next_observations': no[s]})
+        ok &= worst < 2e-6
+        print(f'buffer n={n} capacity={cap}: {count} chunks, worst '
+              f'difference {worst:.1e}')
+    return ok
 
 
 def main():
@@ -181,22 +320,19 @@ def main():
     c_ad, c_rd = report('(c) BC flow loss', off_ainfo['bc_flow_loss'],
                         parts['bc_flow_loss'])
 
-    # -------------------------------------- definitional-difference probes
-    x = jnp.linspace(-4, 4, 1001)
-    g_exact = jn.gelu(x)
-    g_tanh = jax.nn.gelu(x, approximate=True)
-    print(f'[probe] gelu exact-vs-tanh max_abs on [-4,4]: '
-          f'{float(jnp.abs(g_exact - g_tanh).max()):.3e}')
-    print(f'[probe] engine LN eps 1e-5 vs flax 1e-6')
-
     worst = max(a_rd, b_rd, bl_rd, c_rd)
     # float32 rounding bar on the SCALED error: ~1e-7 relative per f32 op,
     # compounded over the deepest chain compared (10 Euler steps x 5-layer
     # MLP + LayerNorm critic, jitted official vs eager engine).
     bar = 5e-6
-    print(f'\nQ2 {"PASS" if worst <= bar else "FAIL"}: worst scaled error '
+    ok = worst <= bar
+    print(f'one-step losses {"PASS" if ok else "FAIL"}: worst scaled error '
           f'{worst:.3e} vs float32-rounding bar {bar:.0e}')
-    return 0 if worst <= bar else 1
+    for actor_type, alpha in (('best-of-n', 100.0), ('distill-ddpg', 300.0)):
+        ok &= check_updates(actor_type, alpha)
+    ok &= check_buffer()
+    print('\nOFFICIAL QC EQUIVALENCE', 'PASSED' if ok else 'FAILED')
+    return 0 if ok else 1
 
 
 if __name__ == '__main__':

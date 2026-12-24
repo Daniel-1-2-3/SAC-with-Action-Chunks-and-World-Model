@@ -99,32 +99,6 @@ def qc_losses(params, feat, chunk, target_q, valid, bc_feat, bc_chunk,
                    'critic_target_q': target_q.mean()}
 
 
-def flow_actions_flax(bc_flow_p, feat, noises, flow_steps):
-    """ compute_flow_actions (official acfql.py:207-223) with the official
-        flax numerics (jn.actor_vf_apply_flax); --arm=qc only. """
-    chunk = noises
-    for i in range(flow_steps):
-        t = jnp.full((chunk.shape[0], 1), i / flow_steps, dtype=chunk.dtype)
-        chunk = chunk + jn.actor_vf_apply_flax(bc_flow_p, feat, chunk,
-                                               t) / flow_steps
-    return jnp.clip(chunk, -1.0, 1.0)
-
-
-def bc_flow_loss_flax(bc_flow_p, bc_feat, bc_chunk, bc_valid, bc_z0, bc_t,
-                      chunk_len, action_dim):
-    """ actor_loss's BC flow term (official acfql.py:63-82) with the
-        official flax numerics; --arm=qc only. Same maths as bc_flow_loss:
-        straight-line velocity regression, per-position valid mask, plain
-        mean. """
-    x_t = (1.0 - bc_t) * bc_z0 + bc_t * bc_chunk
-    vel = bc_chunk - bc_z0
-    pred = jn.actor_vf_apply_flax(bc_flow_p, bc_feat, x_t, bc_t)
-    sq = (pred - vel) ** 2
-    if bc_valid is not None:
-        sq = sq.reshape(-1, chunk_len, action_dim) * bc_valid[..., None]
-    return sq.mean()
-
-
 def bestofn_next_actions(params, next_feat, cand_noise, flow_steps, q_agg):
     """ sample_actions, actor_type 'best-of-n' (official acfql.py
         :180-203): N candidate chunks per state from the BC flow
@@ -134,9 +108,9 @@ def bestofn_next_actions(params, next_feat, cand_noise, flow_steps, q_agg):
         (:197-203). cand_noise (B, N, chunk_dim). """
     B, N, D = cand_noise.shape
     feat_r = jnp.repeat(next_feat[:, None, :], N, axis=1).reshape(B * N, -1)
-    cands = flow_actions_flax(params['actor_bc_flow'], feat_r,
+    cands = flow_actions(params['actor_bc_flow'], feat_r,
                               cand_noise.reshape(B * N, D), flow_steps)
-    q = agg(jn.critic_apply_flax(params['critic'], feat_r, cands),
+    q = agg(jn.critic_apply(params['critic'], feat_r, cands),
             q_agg).reshape(B, N)
     idx = jnp.argmax(q, axis=-1)
     return cands.reshape(B, N, D)[jnp.arange(B), idx]
@@ -152,7 +126,7 @@ def bestofn_target_values(params, next_feat, reward, mask, gamma_h,
         target (the official computes it outside grad_params). """
     next_chunk = bestofn_next_actions(params, next_feat, cand_noise,
                                       flow_steps, q_agg)
-    boot = agg(jn.critic_apply_flax(params['critic_target'], next_feat,
+    boot = agg(jn.critic_apply(params['critic_target'], next_feat,
                                     next_chunk), q_agg)
     return reward + gamma_h * mask * boot
 
@@ -167,10 +141,10 @@ def qc_bestofn_losses(params, feat, chunk, target_q, valid, bc_feat,
         actor receives exactly zero gradient (its parameters never move
         under Adam, matching the official single optimizer). parts keeps
         the control arm's keys (distill_loss logged as 0). """
-    qs = jn.critic_apply_flax(params['critic'], feat, chunk)
+    qs = jn.critic_apply(params['critic'], feat, chunk)
     sq = (qs - target_q[None]) ** 2
     critic_loss = (valid[None] * sq).mean()
-    bc = bc_flow_loss_flax(params['actor_bc_flow'], bc_feat, bc_chunk,
+    bc = bc_flow_loss(params['actor_bc_flow'], bc_feat, bc_chunk,
                            bc_valid, noise['bc_z0'], noise['bc_t'],
                            cfg['chunk_len'], cfg['action_dim'])
     total = critic_loss + bc
@@ -210,8 +184,10 @@ def qc_bestofn_update(params, opt, feat, chunk, target_q, valid, bc_feat,
                                              grads['critic'],
                                              opt['critic'], cfg['lr'])
     tau = cfg['critic_target_tau']
+    # The official target_update reads the PRE-update critic (acfql.py:138-146
+    # is called on the old agent, :157), so the target lags one step.
     new_target = jax.tree.map(lambda tp, p: (1.0 - tau) * tp + tau * p,
-                              params['critic_target'], new_critic)
+                              params['critic_target'], params['critic'])
     new_params = dict(params)
     new_params.update(new_actor)
     new_params['critic'] = new_critic
@@ -253,8 +229,10 @@ def qc_update(params, opt, feat, chunk, target_q, valid, bc_feat, bc_chunk,
                                              grads['critic'],
                                              opt['critic'], cfg['lr'])
     tau = cfg['critic_target_tau']
+    # The official target_update reads the PRE-update critic (acfql.py:138-146
+    # is called on the old agent, :157), so the target lags one step.
     new_target = jax.tree.map(lambda tp, p: (1.0 - tau) * tp + tau * p,
-                              params['critic_target'], new_critic)
+                              params['critic_target'], params['critic'])
     new_params = dict(params)
     new_params.update(new_actor)
     new_params['critic'] = new_critic

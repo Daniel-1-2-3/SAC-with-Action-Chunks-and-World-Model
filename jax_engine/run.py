@@ -432,7 +432,7 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
     assert dataset is not None, 'no offline dataset'
 
     qc_cfg, wm_cfg = cfgs_from_config(config, action_dim)
-    offline = jr.prepare_offline(dataset)
+    offline = jr.prepare_offline(dataset, clip_actions=not shards)
     online_cap = int(general.num_online_steps) + 8
     replay = jr.SeedBatchedReplay(
         offline, S, chunk_len, capacity_cfg=int(config.chunk.replay_capacity),
@@ -532,10 +532,15 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
     # rather than written with a meaningless number.
     coh_on = general.env_name.startswith('cube')
     import json
+    from importlib.metadata import version
+    versions = {k: version(k) for k in ('ogbench', 'mujoco', 'dm_control',
+                                        'gymnasium', 'numpy', 'jax')}
+    print('versions:', versions)
     with open(out_dir / 'run_info.json', 'w') as f:
         json.dump({'arm': arm_name, 'seeds': list(map(int, seeds)),
                    'env_name': general.env_name,
                    'dataset_hashes': dataset_hashes,
+                   'versions': versions,
                    'num_online_steps': int(general.num_online_steps),
                    'num_offline_steps': int(general.num_offline_steps),
                    'chunk_alpha': float(config.chunk.alpha),
@@ -681,7 +686,8 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
             return
         k = (int(step) // shard_interval) % len(shards)
         if k != cur_shard[0]:
-            replay.replace_offline(jr.prepare_offline(load_shard(shards[k])))
+            replay.replace_offline(jr.prepare_offline(
+                load_shard(shards[k]), clip_actions=False))
             cur_shard[0] = k
             print(f'step {step}: offline data -> '
                   f'{os.path.basename(shards[k])}', flush=True)

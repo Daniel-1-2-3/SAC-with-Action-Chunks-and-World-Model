@@ -63,12 +63,15 @@ def step_valid(terminals):
     return jnp.stack(cols, axis=-1)
 
 
-def prepare_offline(dataset):
+def prepare_offline(dataset, clip_actions=True):
     """ seed_from_offline's dataset processing (replay.py:90-103): float32,
-        actions clipped to +-(1 - 1e-5), masks defaulting to ~terminals. """
+        actions clipped to +-(1 - 1e-5), masks defaulting to ~terminals.
+        clip_actions False: dataset_dir files, which the official QC loader
+        (envs/ogbench_utils.py) does not clip. """
     obs = np.asarray(dataset['observations'], dtype=np.float32)
-    act = np.clip(np.asarray(dataset['actions'], dtype=np.float32),
-                  -1.0 + 1e-5, 1.0 - 1e-5)
+    act = np.asarray(dataset['actions'], dtype=np.float32)
+    if clip_actions:
+        act = np.clip(act, -1.0 + 1e-5, 1.0 - 1e-5)
     rew = np.asarray(dataset['rewards'], dtype=np.float32).reshape(-1, 1)
     nobs = np.asarray(dataset['next_observations'], dtype=np.float32)
     term = np.asarray(dataset['terminals']).reshape(-1).astype(bool)

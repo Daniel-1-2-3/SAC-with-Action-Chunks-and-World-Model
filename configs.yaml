@@ -52,10 +52,10 @@ defaults:
   # The world-model exploration bonus (explore_v1 and qc_explore arms).
   wm_explore:
     beta: 1.0
-    # How candidate novelty enters the score (JAX engine; the torch
-    # engines implement only ref_ratio and refuse disagreement):
-    #   disagreement  (default) the standard ensemble-disagreement bonus
-    #                 (ICM / Disagreement / Plan2Explore):
+    # How candidate novelty enters the score:
+    #   disagreement  (default) ensemble disagreement (the Disagreement /
+    #                 Plan2Explore signal), added to the candidate's critic
+    #                 score at selection, never to the reward:
     #                 bonus_i = w * d_i with d_i the raw path disagreement
     #                 and w = beta * sigma_Q0 / d0 a fixed per-seed weight
     #                 calibrated ONCE at online start on offline states.
