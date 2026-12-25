@@ -23,8 +23,11 @@ import sys
 import numpy as np
 
 TASKS = tuple(os.environ.get('ANALYZE_TASKS', 't4').split(','))
-METHODS = ('qc', 'qc_explore', 'qcfql', 'sqc', 'explore')
-PAIRS = (('qc_explore', 'qc'), ('explore', 'sqc'))
+METHODS = ('qc', 'qc_explore', 'qc_explore_mid', 'qc_explore_far', 'qcfql',
+           'sqc', 'explore')
+PAIRS = (('qc_explore', 'qc'), ('qc_explore_mid', 'qc'),
+         ('qc_explore_far', 'qc'), ('qc_explore_mid', 'qc_explore'),
+         ('qc_explore_far', 'qc_explore'), ('explore', 'sqc'))
 SEEDS = (0, 1, 2)
 BLOCK = 100_000
 

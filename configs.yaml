@@ -104,6 +104,12 @@ defaults:
     # gate    learning-progress gate (torch engines only, kept for
     #         reproducibility; the JAX engine refuses it)
     controller: always
+    # How far ahead the bonus looks, in env steps (--arm=qc_explore only).
+    # 0 = the chunk's own 5 steps. Above that, a learned critic adds the
+    # novelty that follows the chunk (jax_engine/novelty.py).
+    novelty_horizon_steps: 0
+    # Offline updates that critic gets before the first online step.
+    novelty_pretrain_steps: 50000
     bandit_window: 40
     bandit_c: 1.0
 

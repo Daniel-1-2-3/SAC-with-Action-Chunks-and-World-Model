@@ -35,6 +35,7 @@ import numpy as np
 
 from jax_engine import engine as je
 from jax_engine import nets as jn
+from jax_engine import novelty as jnov
 from jax_engine import replay as jr
 from jax_engine import select as js
 from jax_engine import wm as jwm
@@ -470,6 +471,21 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
         # arm; chunk.qc_num_samples is N for acting AND the TD target.
         sel_cfg['candidate_source'] = 'bc'
         sel_cfg['n_candidates'] = int(config.chunk.qc_num_samples)
+    # Long-lookahead novelty (jax_engine/novelty.py). 0 = the 5-step bonus;
+    # nothing below that is guarded by nov_discount runs then.
+    nov_horizon = int(config.wm_explore.novelty_horizon_steps)
+    nov_discount = 0.0
+    if nov_horizon and arm_name == 'qc_explore':
+        if nov_horizon <= chunk_len or novelty_mode != 'disagreement':
+            raise ValueError('novelty_horizon_steps must exceed chunk_len '
+                             "and needs novelty_mode 'disagreement'")
+        nov_discount = 1.0 - chunk_len / nov_horizon
+        qc_step = je.make_qc_bestofn_update_fn(qc_cfg,
+                                               return_next_chunk=True)
+        nov_step = jnov.make_update_fn(nov_discount, qc_cfg)
+    elif nov_horizon:
+        raise ValueError('novelty_horizon_steps needs --arm=qc_explore')
+    nov_cal = {'d0': None, 'ratio': None}
     select_fn = je.make_select_fn(qc_cfg, sel_cfg)
     e = config.wm_explore
     controller = str(e.controller)
@@ -668,6 +684,78 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
         info['calibration_n_used'] = int(cal['n_states'])
         info_path.write_text(_json.dumps(info, indent=2))
 
+    def pretrain_novelty(steps):
+        """ Before the first online step: train the future-novelty critic
+            on the offline data with the policy, task critic and world model
+            frozen, then set the bonus scale. ratio makes the full novelty
+            spread the candidates exactly as far apart as the 5-step bonus
+            does on average, so horizons differ in WHICH chunks they favour
+            and not in how hard they push. All randomness is dedicated. """
+        nonlocal stacked
+        d0 = jnp.asarray(cal['d0'], jnp.float32)
+        nov_cal['d0'] = d0
+        states = [jnov.init(_folded_key(12, (int(s),)), obs_dim, qc_cfg)
+                  for s in seeds]
+        nov = jax.tree.map(lambda *xs: jnp.stack(xs), *states)
+        rngs = [np.random.default_rng(3_000_000_019 + int(s)) for s in seeds]
+        next_fn = jnov.make_next_chunk_fn(qc_cfg)
+        bs = int(config.chunk.batch_size)
+        t0 = time.time()
+        for j in range(1, steps + 1):
+            b = replay.gather_chunks(replay.starts(bs, chunk_len, rngs),
+                                     qc_cfg['gamma'])
+            keys = jnp.stack([_folded_key(13, (int(s), j)) for s in seeds])
+            nxt = next_fn(stacked['qc'], b['next_obs'], keys)
+            nov, parts = nov_step(nov, stacked['wm'], b, nxt, d0)
+            if j % max(steps // 10, 1) == 0:
+                print(f'novelty pretraining {j}/{steps}  '
+                      + '  '.join(f'{k} {np.asarray(parts[k]).round(4)}'
+                                  for k in ('loss', 'future_mean',
+                                            'target_mean'))
+                      + f'  {time.time() - t0:.0f}s', flush=True)
+        stacked = {**stacked, 'nov': nov}
+
+        n = sel_cfg['n_candidates']
+
+        def one(nv, qc_p, wm_p, state, key, d):
+            cands, _, _ = js.score_candidates_bc(
+                qc_p, state, jax.random.normal(
+                    key, (n, action_dim * chunk_len)),
+                qc_cfg['q_agg'], qc_cfg['flow_steps'])
+            return jnov.spread_stats(nv, wm_p, state, cands, d, qc_cfg)
+
+        fn = jax.jit(jax.vmap(jax.vmap(one, (None, None, None, 0, 0, None)),
+                              (0, 0, 0, 0, 0, 0)))
+        rows = np.stack([r.integers(0, replay.offline_size, CAL_STATES)
+                         for r in rngs])
+        tot = {}
+        for c0 in range(0, CAL_STATES, CAL_CHUNK):
+            idx = rows[:, c0:c0 + CAL_CHUNK]
+            st = jnp.stack([replay.shared['obs'][idx[i]] for i in range(S)])
+            keys = jnp.stack([jnp.stack([
+                _folded_key(14, (int(s), c0 + j))
+                for j in range(idx.shape[1])]) for s in seeds])
+            for k, v in fn(nov, stacked['qc'], stacked['wm'], st, keys,
+                           d0).items():
+                tot[k] = tot.get(k, 0.0) + np.asarray(v, np.float64).sum(1)
+        tot = {k: v / CAL_STATES for k, v in tot.items()}
+        ratio = (tot['sd_near'] / tot['sd_full']).astype(np.float32)
+        assert np.isfinite(ratio).all() and (ratio > 0).all(), tot
+        nov_cal['ratio'] = jnp.asarray(ratio)
+        tot['ratio'] = ratio
+        print(f'novelty lookahead {nov_horizon} steps (discount per chunk '
+              f'{nov_discount:.4f}): '
+              + '  '.join(f'{k} {v.round(4).tolist()}'
+                          for k, v in tot.items()), flush=True)
+        import json as _json
+        p = out_dir / 'run_info.json'
+        info = _json.loads(p.read_text())
+        info['novelty'] = {'horizon_steps': nov_horizon,
+                           'discount_per_chunk': nov_discount,
+                           'pretrain_steps': steps,
+                           **{k: v.tolist() for k, v in tot.items()}}
+        p.write_text(_json.dumps(info, indent=2))
+
     # Check-only hook (log-only): dump the QC start indices of the first
     # 500 updates, for the proof that wm_online_frac never shifts them.
     _dump_starts_dir = None
@@ -743,6 +831,15 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
                           for s in seeds])
         stacked, qparts = qc_step(stacked, cb, keys)
         n_updates += 1
+        if nov_discount > 0.0 and 'nov' in stacked:
+            new_nov, nparts = nov_step(stacked['nov'], stacked['wm'], cb,
+                                       qparts['next_chunk'], nov_cal['d0'])
+            stacked = {**stacked, 'nov': new_nov}
+            if on:
+                for k in nparts:
+                    vals = np.asarray(nparts[k])
+                    for i in range(S):
+                        row[i][f'novelty/{k}'] = float(vals[i])
         if on:
             import json as _json
             for k in ('critic_loss', 'actor_loss', 'bc_flow_loss',
@@ -775,7 +872,10 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
             else jnp.zeros((S,), jnp.float32)
         idx, crit_idx, take, bonus_mean, aux = select_fn(
             stacked['qc'], stacked['wm'], jnp.asarray(states), keys, emas,
-            gs, w_arr, collecting)
+            gs, w_arr, collecting,
+            {'critic': stacked['nov']['critic'], 'd0': nov_cal['d0'],
+             'ratio': nov_cal['ratio']}
+            if nov_discount > 0.0 and collecting else None)
         chunks = np.asarray(take).reshape(S, chunk_len, action_dim)
         aux = {k: np.asarray(v) for k, v in aux.items()}
         aux['idx'] = np.asarray(idx)
@@ -1033,6 +1133,8 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
         # first collection decision; never again mid-run (a checkpoint
         # that carried a calibration block was restored above instead).
         calibrate()
+    if nov_discount > 0.0 and int(general.num_online_steps) > 0:
+        pretrain_novelty(int(config.wm_explore.novelty_pretrain_steps))
     if diag is not None:
         if arm_name == 'explore_v1' and cal['w'] is not None:
             diag.set_w(np.asarray(cal['w']), source='explore')

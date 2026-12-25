@@ -18,6 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from jax_engine import nets as jn
+from jax_engine import novelty as jnov
 from jax_engine import optim
 from jax_engine import qc as jqc
 from jax_engine import select as js
@@ -148,7 +149,7 @@ def make_update_fns(qc_cfg, wm_cfg, track_novelty):
     return (jax.jit(jax.vmap(qc_one)), jax.jit(jax.vmap(wm_one)))
 
 
-def make_qc_bestofn_update_fn(qc_cfg):
+def make_qc_bestofn_update_fn(qc_cfg, return_next_chunk=False):
     """ The --arm=qc update (official QC, actor_type 'best-of-n'): same
         jit/vmap shape as make_update_fns' qc step, but the TD target's
         next action is the best of chunk.qc_num_samples BC-flow samples at
@@ -156,7 +157,9 @@ def make_qc_bestofn_update_fn(qc_cfg):
         only (jqc.qc_bestofn_update). No world-model step exists for this
         arm. Noise layout: target candidates (B, N, chunk_dim) plus the
         BC flow pair -- drawn from the same per-(seed, step) key the
-        control arm's maker uses, split for this arm's own shapes. """
+        control arm's maker uses, split for this arm's own shapes.
+        return_next_chunk also hands the target's next chunk back in parts
+        (the novelty critic trains on it). """
     gamma_h = qc_cfg['gamma'] ** qc_cfg['chunk_len']
     chunk_dim = qc_cfg['action_dim'] * qc_cfg['chunk_len']
     n = int(qc_cfg['n_samples'])
@@ -170,14 +173,18 @@ def make_qc_bestofn_update_fn(qc_cfg):
 
     def qc_one(state, batch, key):
         noise = noise_maker(key, batch['obs'].shape[0])
-        target_q = jqc.bestofn_target_values(
-            state['qc'], batch['next_obs'], batch['chunk_reward'],
-            batch['chunk_mask'], gamma_h, noise['target_cands'],
+        next_chunk = jqc.bestofn_next_actions(
+            state['qc'], batch['next_obs'], noise['target_cands'],
             qc_cfg['flow_steps'], qc_cfg['q_agg'])
+        target_q = jqc.chunk_target_values(
+            state['qc'], batch['next_obs'], batch['chunk_reward'],
+            batch['chunk_mask'], gamma_h, next_chunk, qc_cfg['q_agg'])
         new_qc, new_opt, parts = jqc.qc_bestofn_update(
             state['qc'], state['opt']['qc'], batch['obs'], batch['chunk'],
             target_q, batch['valid'], batch['obs'], batch['chunk'],
             batch['step_valid'], noise, qc_cfg)
+        if return_next_chunk:
+            parts['next_chunk'] = next_chunk
         state = dict(state)
         state['qc'] = new_qc
         state['opt'] = dict(state['opt'])
@@ -202,7 +209,7 @@ def make_select_fn(qc_cfg, sel_cfg):
     AUX_KEYS = ('sigma_q', 'd_mean', 'ratio_mean', 'nu_mean', 'nu_max',
                 'nu_frac_active', 'nu_frac_saturated')
 
-    def one(qc_params, wm_params, state, key, ema, g, w, collecting):
+    def one(qc_params, wm_params, state, key, ema, g, w, collecting, nov):
         cand_noise = jax.random.normal(key, (n, chunk_dim))
         if sel_cfg.get('candidate_source', 'actor') == 'bc':
             # --arm=qc: candidates are BC-flow samples (the official
@@ -223,6 +230,13 @@ def make_select_fn(qc_cfg, sel_cfg):
                 score, bonus, _, aux = js.disagreement_bonus(
                     wm_params, feat_n, cands, critic_score, w, g,
                     qc_cfg['chunk_len'], qc_cfg['action_dim'])
+                if nov is not None:
+                    # Long lookahead (jax_engine/novelty.py): bonus =
+                    # g * w * ratio * (d + d0 * F).
+                    bonus = nov['ratio'] * (
+                        bonus + g * w * nov['d0'] * jnov.future(
+                            nov['critic'], feat_n, cands))
+                    score = critic_score + bonus
             else:
                 score, bonus, _, aux = js.explore_bonus(
                     wm_params, feat_n, cands, qs, critic_score, ema, g,
@@ -241,7 +255,7 @@ def make_select_fn(qc_cfg, sel_cfg):
         aux['d_ref'] = ema
         return idx, crit_idx, cands[idx], bonus_mean, aux
 
-    return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, 0, 0, 0, None)),
+    return jax.jit(jax.vmap(one, in_axes=(0, 0, 0, 0, 0, 0, 0, None, 0)),
                    static_argnums=7)
 
 

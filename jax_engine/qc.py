@@ -126,6 +126,13 @@ def bestofn_target_values(params, next_feat, reward, mask, gamma_h,
         target (the official computes it outside grad_params). """
     next_chunk = bestofn_next_actions(params, next_feat, cand_noise,
                                       flow_steps, q_agg)
+    return chunk_target_values(params, next_feat, reward, mask, gamma_h,
+                               next_chunk, q_agg)
+
+
+def chunk_target_values(params, next_feat, reward, mask, gamma_h, next_chunk,
+                        q_agg):
+    """ The TD target above for an already chosen next chunk. """
     boot = agg(jn.critic_apply(params['critic_target'], next_feat,
                                     next_chunk), q_agg)
     return reward + gamma_h * mask * boot

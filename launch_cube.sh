@@ -14,6 +14,11 @@
 #            --arm=qc_explore (novelty bonus on the 32 BC-flow candidates'
 #            critic scores during collection; eval is bonus-off)
 #
+#   lookahead  the bonus looking further ahead, from the same checkpoint:
+#            qc_explore_mid (50 steps) and qc_explore_far (200 steps);
+#            qc_explore is the 5-step version. Needs only
+#            <task>/offline/engine_offline.ckpt
+#
 # Offline eval every 100k x 50 episodes; online eval every 50k x 50.
 # wandb project exploration, run names cube_<task>_<method>.
 # Output under /workspace/cube/<task>/.
@@ -82,17 +87,19 @@ offline() {
 }
 
 branch() {
-    TASK=$1; METHOD=$2; ENV=$(env_for $TASK)
+    TASK=$1; METHOD=$2; ENV=$(env_for $TASK); MARGS=""
     case "$METHOD" in
     qc)         ARM=qc_wm ;;
     qc_explore) ARM=qc_explore ;;
+    qc_explore_mid) ARM=qc_explore; MARGS="--wm_explore.novelty_horizon_steps=50" ;;
+    qc_explore_far) ARM=qc_explore; MARGS="--wm_explore.novelty_horizon_steps=200" ;;
     *)          usage ;;
     esac
     OFFCKPT=$OUT/$TASK/offline/engine_offline.ckpt
     test -f $OFFCKPT || { echo "missing $OFFCKPT (run: $0 offline $TASK)"; exit 1; }
     DIR=$OUT/$TASK/$METHOD
     mkdir -p $DIR
-    $PY train_jax.py --arm=$ARM --seeds=$SEEDS --load=$OFFCKPT \
+    $PY train_jax.py --arm=$ARM --seeds=$SEEDS --load=$OFFCKPT $MARGS \
       --general.env_name=$ENV $(data_args $TASK) \
       --general.num_offline_steps=1000000 --general.num_online_steps=1000000 \
       --general.eval_every=50000 --general.eval_episodes=50 \
@@ -129,6 +136,14 @@ offline)
 branch)
     branch $2 $3 &
     echo "branch $2 $3 launched; log: $OUT/$2/$3.log"
+    ;;
+lookahead)
+    TASK=$2; env_for $TASK > /dev/null
+    branch $TASK qc_explore_mid &
+    branch $TASK qc_explore_far &
+    wait
+    ANALYZE_TASKS=$TASK $PY analyze_cube.py $OUT > $OUT/$TASK/analysis.txt 2>&1
+    echo "all done: $OUT/$TASK/analysis.txt"
     ;;
 all|resume)
     TASK=$2; env_for $TASK > /dev/null
