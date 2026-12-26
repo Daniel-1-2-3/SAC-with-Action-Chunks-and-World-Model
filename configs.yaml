@@ -162,9 +162,6 @@ defaults:
     # (qc repo agents/acfql.py:339, config.actor_num_samples). The other
     # arms never read this key; the qc arm never reads select_n or alpha.
     qc_num_samples: 32
-    # --arm=qc_sqc only: the online step after which QC training, collection
-    # and eval become SQC's. Must be set for that arm; 0 otherwise.
-    sqc_switch_step: 0
     # Observation slice holding the end-effector xyz, for eval/coherence.
     # Measured on cube-single and cube-double.
     eef_slice: [12, 15]

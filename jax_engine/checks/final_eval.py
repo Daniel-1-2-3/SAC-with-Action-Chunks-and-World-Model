@@ -37,15 +37,11 @@ def main(env_name, episodes, out_csv, paths):
 
     root = pathlib.Path(__file__).resolve().parents[2]
     config = load_config(root, [f'--general.env_name={env_name}'])
-    def picks_like_qc(extra):
-        # a qc_sqc checkpoint picks like SQC once it has switched
-        return extra['arm'] in jrun.QC_ARMS and not extra.get('sqc_stage')
-
     runs = [(pathlib.Path(p).parent.name, je.load_checkpoint(p), False)
             for p in paths]
     if os.environ.get('FLOW') == '1':
         runs += [(n + '_flow', x, True) for n, x, _ in runs
-                 if not picks_like_qc(x[1])]
+                 if x[1]['arm'] not in jrun.QC_ARMS]
     names = [n for n, _, _ in runs]
     loaded = [x for _, x, _ in runs]
     seeds = loaded[0][1]['seeds']
@@ -56,7 +52,7 @@ def main(env_name, episodes, out_csv, paths):
     qc_cfg, _ = jrun.cfgs_from_config(config, A)
     fns = []
     for name, (_, extra), flow in runs:
-        qc = flow or picks_like_qc(extra)
+        qc = flow or extra['arm'] in jrun.QC_ARMS
         cfg = {'n_candidates': int(config.chunk.qc_num_samples if qc
                                    else config.chunk.select_n), 'beta': 0.0}
         if qc:

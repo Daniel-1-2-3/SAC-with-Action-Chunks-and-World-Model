@@ -60,9 +60,8 @@ OFFICIAL_HASHES = {
 # qc: official QC (best-of-n), no world model. qc_wm: the same QC training
 # plus world-model training, bonus off -- the QC baseline that qc_explore
 # branches against. qc_explore: qc_wm plus the novelty bonus on the N
-# BC-flow candidates' critic scores during collection. qc_sqc: qc_wm until
-# chunk.sqc_switch_step online steps, then SQC (no bonus), one run throughout.
-QC_ARMS = ('qc', 'qc_wm', 'qc_explore', 'qc_sqc')
+# BC-flow candidates' critic scores during collection.
+QC_ARMS = ('qc', 'qc_wm', 'qc_explore')
 EXPLORE_ARMS = ('explore_v1', 'qc_explore')
 
 EVAL_CSV_FIELDS = [
@@ -446,7 +445,6 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
                               num_dyn)
     qc_step, wm_step = je.make_update_fns(qc_cfg, wm_cfg,
                                           track_novelty=(beta > 0.0))
-    sqc_step = qc_step
     if arm_name in QC_ARMS:
         # Official QC (actor_type 'best-of-n'): BC-flow TD target with
         # best-of-N selection, no distillation, no world model. The maker
@@ -489,20 +487,6 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
         raise ValueError('novelty_horizon_steps needs --arm=qc_explore')
     nov_cal = {'d0': None, 'ratio': None}
     select_fn = je.make_select_fn(qc_cfg, sel_cfg)
-    # arm qc_sqc: updates up to and including online step sqc_switch are
-    # QC's; from the next one on, updates, collection and eval are SQC's.
-    sqc_switch = int(config.chunk.sqc_switch_step)
-    sqc_stage = [False]
-    if arm_name == 'qc_sqc':
-        if not int(general.start_training) <= sqc_switch \
-                < int(general.num_online_steps):
-            raise ValueError('--arm=qc_sqc needs start_training <= '
-                             'chunk.sqc_switch_step < num_online_steps')
-        actor_step = je.make_background_actor_fn(qc_cfg)
-        sqc_select_fn = je.make_select_fn(
-            qc_cfg, {'n_candidates': int(config.chunk.select_n), 'beta': 0.0})
-    elif sqc_switch:
-        raise ValueError('chunk.sqc_switch_step needs --arm=qc_sqc')
     e = config.wm_explore
     controller = str(e.controller)
     if controller == 'bandit':
@@ -577,7 +561,6 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
                    'num_offline_steps': int(general.num_offline_steps),
                    'chunk_alpha': float(config.chunk.alpha),
                    'qc_num_samples': int(config.chunk.qc_num_samples),
-                   'sqc_switch_step': sqc_switch,
                    'engine': 'jax'}, f, indent=2)
     start_time = time.time()
     n_updates = 0
@@ -804,12 +787,6 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
             seed<k>/metrics.jsonl -- the written files the Part 5
             behaviour comparison reads. """
         nonlocal stacked, n_updates
-        if arm_name == 'qc_sqc' and phase_key != 0 and not sqc_stage[0] \
-                and step_index > sqc_switch:
-            stacked = je.switch_to_sqc(stacked)
-            sqc_stage[0] = True
-            print(f'online step {step_index}: switched from QC to SQC',
-                  flush=True)
         on = (log_step is not None
               and step_index % int(general.log_every) == 0)
         row = [{} for _ in seeds] if on else None
@@ -852,12 +829,7 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
         keys = jnp.stack([train_step_key(1, int(s),
                                          phase_key + step_index)
                           for s in seeds])
-        aparts = {}
-        if arm_name == 'qc_sqc' and phase_key != 0 and not sqc_stage[0]:
-            stacked, aparts = actor_step(stacked, cb, jnp.stack(
-                [_folded_key(15, (int(s), step_index)) for s in seeds]))
-        stacked, qparts = (sqc_step if sqc_stage[0] else qc_step)(
-            stacked, cb, keys)
+        stacked, qparts = qc_step(stacked, cb, keys)
         n_updates += 1
         if nov_discount > 0.0 and 'nov' in stacked:
             new_nov, nparts = nov_step(stacked['nov'], stacked['wm'], cb,
@@ -875,12 +847,6 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
                 vals = np.asarray(qparts[k])
                 for i in range(S):
                     row[i][f'sac/{k}'] = float(vals[i])
-            for k, v in aparts.items():
-                for i in range(S):
-                    row[i][f'sac/{k}'] = float(np.asarray(v)[i])
-            if arm_name == 'qc_sqc':
-                for i in range(S):
-                    row[i]['sac/sqc_stage'] = float(sqc_stage[0])
             for i in range(S):
                 row[i]['step'] = int(log_step)
                 with open(metrics_files[i], 'a') as f:
@@ -904,8 +870,7 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
                 'collection decision before calibration'
         w_arr = cal['w'] if cal['w'] is not None \
             else jnp.zeros((S,), jnp.float32)
-        idx, crit_idx, take, bonus_mean, aux = (
-            sqc_select_fn if sqc_stage[0] else select_fn)(
+        idx, crit_idx, take, bonus_mean, aux = select_fn(
             stacked['qc'], stacked['wm'], jnp.asarray(states), keys, emas,
             gs, w_arr, collecting,
             {'critic': stacked['nov']['critic'], 'd0': nov_cal['d0'],
@@ -1043,8 +1008,6 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
             extra['bandits'] = [{'pulls': b.pulls, 'arm': b.arm}
                                 for b in bandits]
         extra['replay_n_added'] = replay.n_added
-        if arm_name == 'qc_sqc':
-            extra['sqc_stage'] = sqc_stage[0]
         if wm_online_frac > 0.0:
             # Optional key: at 0.0 the dedicated WM-online generators are
             # never drawn from (their fresh init is exact on load), and
@@ -1091,8 +1054,7 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
     # the qc arm trains different objectives on the same net shapes, so a
     # cross-load would silently 'work'. Refuse it loudly instead.
     ARM_GROUPS = {'control': 'fql', 'explore_v1': 'fql', 'qc': 'qc',
-                  'qc_wm': 'qc_wm', 'qc_explore': 'qc_wm',
-                  'qc_sqc': 'qc_wm'}
+                  'qc_wm': 'qc_wm', 'qc_explore': 'qc_wm'}
 
     if load_ckpt is not None:
         loaded, extra = je.load_checkpoint(load_ckpt)
@@ -1173,8 +1135,6 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
         calibrate()
     if nov_discount > 0.0 and int(general.num_online_steps) > 0:
         pretrain_novelty(int(config.wm_explore.novelty_pretrain_steps))
-    if arm_name == 'qc_sqc':
-        stacked = je.init_background_actor_opt(stacked)
     if diag is not None:
         if arm_name == 'explore_v1' and cal['w'] is not None:
             diag.set_w(np.asarray(cal['w']), source='explore')
