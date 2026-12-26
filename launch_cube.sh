@@ -1,6 +1,7 @@
 #!/bin/bash
 # QC vs QC + explore on OGBench cube-triple task 4 (t4) and
-# cube-quadruple tasks 3/4 with the 10M dataset (q3, q4), 3 seeds each.
+# cube-quadruple tasks 2/3/4 with the 10M dataset (q2, q3, q4), 3 seeds
+# each.
 #
 # 10M cube-quadruple = the first 10 files (000-009, 1M transitions each)
 # of the official cube-quadruple-play-100m-v0 set, swapped every 1000
@@ -54,11 +55,12 @@ BASE=qc
 QUAD_DIR=/workspace/datasets/cube-quadruple-10m
 QUAD_URL=https://rail.eecs.berkeley.edu/datasets/ogbench/cube-quadruple-play-100m-v0
 
-usage() { echo "usage: $0 data <t4|q> | offline <task> | branch <task> <qc|qc_explore> | all <task> | resume <task> [wandb_run_id] | sqc <task> | sqc_resume <task> [wandb_run_id]   (task: t4 q3 q4)"; exit 1; }
+usage() { echo "usage: $0 data <t4|q> | offline <task> | branch <task> <qc|qc_explore> | all <task> | resume <task> [wandb_run_id] | sqc <task> | sqc_resume <task> [wandb_run_id]   (task: t4 q2 q3 q4)"; exit 1; }
 
 env_for() {
     case "$1" in
     t4) echo cube-triple-play-singletask-task4-v0 ;;
+    q2) echo cube-quadruple-play-singletask-task2-v0 ;;
     q3) echo cube-quadruple-play-singletask-task3-v0 ;;
     q4) echo cube-quadruple-play-singletask-task4-v0 ;;
     *)  usage ;;
@@ -67,7 +69,7 @@ env_for() {
 
 data_args() {
     case "$1" in
-    q3|q4) echo "--general.dataset_dir=$QUAD_DIR --general.num_datasets=10 --general.dataset_replace_interval=1000" ;;
+    q2|q3|q4) echo "--general.dataset_dir=$QUAD_DIR --general.num_datasets=10 --general.dataset_replace_interval=1000" ;;
     esac
 }
 
