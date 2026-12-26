@@ -13,6 +13,13 @@
         protect     flow_novel without the chunks after which the world model
                     predicts fewer cubes in place than now
 
+    OFFLINE=<engine_offline.ckpt> in the environment plays these instead: does
+    the flow policy from BEFORE online training get the robot moving again?
+        normal          as above
+        offline_random  when stuck, one chunk of the offline flow policy
+        offline_flow    when stuck, actor's 16 + 16 of the offline flow
+                        policy, best by the trained critic
+
     w is the explore run's own calibrated weight, so one checkpoint in the list
     must be an explore run branched from the same offline phase.
 
@@ -30,7 +37,10 @@ import time
 from jax_engine.checks.bonus_cost import free_gb
 
 STUCK = 200
-VARIANTS = ('normal', 'flow_random', 'flow', 'novel', 'flow_novel', 'protect')
+OFFLINE = os.environ.get('OFFLINE')
+VARIANTS = (('normal', 'offline_random', 'offline_flow') if OFFLINE else
+            ('normal', 'flow_random', 'flow', 'novel', 'flow_novel',
+             'protect'))
 CUBE0, CUBE_DIM = 19, 9          # cube i's xyz: obs[19 + 9i : 22 + 9i]
 
 
@@ -61,8 +71,9 @@ def why_not_placed(xyz, goals):
 
 
 def make_score_fn(qc_cfg, wm_cfg, n):
-    """ Per seed: 2n chunks (n actor, n flow) with their critic score,
-        world-model disagreement and predicted reward after the last action. """
+    """ Per seed: 3n chunks (n actor, n flow, n flow of the policy in off_flow)
+        with their critic score, world-model disagreement and predicted reward
+        after the last action. """
     import jax
     import jax.numpy as jnp
 
@@ -72,21 +83,25 @@ def make_score_fn(qc_cfg, wm_cfg, n):
     L, A = qc_cfg['chunk_len'], qc_cfg['action_dim']
     bins = jnp.linspace(wm_cfg['vmin'], wm_cfg['vmax'], wm_cfg['num_bins'])
 
-    def one(qc, wm, state, key):
+    def one(qc, wm, off_flow, state, key):
         actor, _, qa = js.score_candidates(
             qc, state, jax.random.normal(key, (n, L * A)), qc_cfg['q_agg'])
         flow, _, qf = js.score_candidates_bc(
             qc, state, jax.random.normal(jax.random.fold_in(key, 1),
                                          (n, L * A)),
             qc_cfg['q_agg'], qc_cfg['flow_steps'])
-        cands = jnp.concatenate([actor, flow])
-        acts = cands.reshape(2 * n, L, A)
-        z0 = jn.encode(wm, jnp.broadcast_to(state, (2 * n, state.shape[-1])))
+        off, _, qo = js.score_candidates_bc(
+            {**qc, 'actor_bc_flow': off_flow}, state,
+            jax.random.normal(jax.random.fold_in(key, 1), (n, L * A)),
+            qc_cfg['q_agg'], qc_cfg['flow_steps'])
+        cands = jnp.concatenate([actor, flow, off])
+        acts = cands.reshape(3 * n, L, A)
+        z0 = jn.encode(wm, jnp.broadcast_to(state, (3 * n, state.shape[-1])))
         z = z0
         for k in range(L - 1):
             z = jn.next_all(wm, z, acts[:, k]).mean(0)
         r = jn.from_two_hot(jn.reward_logits(wm, z, acts[:, -1]), bins)
-        return (cands, jnp.concatenate([qa, qf]),
+        return (cands, jnp.concatenate([qa, qf, qo]),
                 jwm.path_disagreement(wm, z0, acts), r.squeeze(-1))
 
     return jax.jit(jax.vmap(one))
@@ -99,10 +114,15 @@ def choose(variant, stuck, q, d, r_pred, r_now, w, n):
         return int(np.argmax(q[:n]))
     if variant == 'flow_random':
         return n
+    if variant == 'offline_random':
+        return 2 * n
+    if variant == 'offline_flow':
+        pool = np.r_[:n, 2 * n:3 * n]
+        return int(pool[np.argmax(q[pool])])
     m = n if variant == 'novel' else 2 * n
     s = q[:m] + (0.0 if variant == 'flow' else w * d[:m])
     if variant == 'protect':
-        ok = r_pred > r_now - 0.5
+        ok = r_pred[:m] > r_now - 0.5
         if ok.any():
             s = np.where(ok, s, -np.inf)
     return int(np.argmax(s))
@@ -127,6 +147,12 @@ def main(env_name, episodes, out_csv, paths):
               if 'calibration' in x), None)
     assert w is not None, 'one checkpoint must be an explore run'
     S = len(seeds)
+    off = None
+    if OFFLINE:
+        off, x = je.load_checkpoint(OFFLINE)
+        assert x['seeds'] == seeds and x['replay_n_added'] == 0, \
+            'OFFLINE must be the offline checkpoint of the same seeds'
+        off = off['qc']['actor_bc_flow']
     env = ogbench.make_env_and_datasets(env_name, env_only=True)
     env.reset()
     goals = np.asarray(env.unwrapped.cur_task_info['goal_xyzs'])
@@ -144,7 +170,7 @@ def main(env_name, episodes, out_csv, paths):
     rows, reasons, t0 = [], {}, time.time()
     for name, (st, _) in zip(names, loaded):
         for g0 in range(0, len(VARIANTS), group):
-            play(name, st, VARIANTS[g0:g0 + group], seeds, episodes, goals, w,
+            play(name, st, off, VARIANTS[g0:g0 + group], seeds, episodes, goals, w,
                  config, L, n, rows, reasons)
             print(f'{name}: {", ".join(VARIANTS[g0:g0 + group])} done, '
                   f'{(time.time() - t0) / 60:.0f} min', flush=True)
@@ -157,7 +183,7 @@ def main(env_name, episodes, out_csv, paths):
     print('STUCK TEST DONE', out_csv)
 
 
-def play(name, st, variants, seeds, episodes, goals, w, config, L, n, rows,
+def play(name, st, off, variants, seeds, episodes, goals, w, config, L, n, rows,
          reasons):
     import jax.numpy as jnp
     import numpy as np
@@ -168,6 +194,8 @@ def play(name, st, variants, seeds, episodes, goals, w, config, L, n, rows,
     A = envs.action_dim
     qc_cfg, wm_cfg = jrun.cfgs_from_config(config, A)
     score = make_score_fn(qc_cfg, wm_cfg, n)
+    if off is None:
+        off = st['qc']['actor_bc_flow']
     for ep in range(episodes):
         obs = envs.reset(seeds=[900_000_000 + 100_000 * int(s) + ep
                                 for s in seeds] * V)
@@ -180,8 +208,10 @@ def play(name, st, variants, seeds, episodes, goals, w, config, L, n, rows,
         best, since = now.copy(), np.zeros(R, int)
         stat = [dict(solved=0, stuck_steps=0, stuck_spells=0, freed=0, lost=0,
                      lifts=0, mismatch=0, chunks=0, wm_drop=0, wm_drop_right=0,
-                     real_drop=0, sd_actor=0.0, sd_flow=0.0, flow_better=0,
-                     stuck_picks=0) for _ in range(R)]
+                     real_drop=0, sd_actor=0.0, sd_flow=0.0, sd_off=0.0,
+                     sd_actor_moving=0.0, sd_off_moving=0.0, flow_better=0,
+                     stuck_picks=0, path_stuck=0.0, path_moving=0.0,
+                     steps=0) for _ in range(R)]
         up = np.zeros((R, N), bool)
         was_stuck = np.zeros(R, bool)
         k = 0
@@ -196,8 +226,8 @@ def play(name, st, variants, seeds, episodes, goals, w, config, L, n, rows,
                 if not alive[v * S:(v + 1) * S].any():
                     continue
                 c, q, d, r = map(np.asarray, score(
-                    st['qc'], st['wm'], jnp.asarray(obs[v * S:(v + 1) * S]),
-                    keys))
+                    st['qc'], st['wm'], off,
+                    jnp.asarray(obs[v * S:(v + 1) * S]), keys))
                 for j in range(S):
                     i = v * S + j
                     if not alive[i]:
@@ -208,8 +238,13 @@ def play(name, st, variants, seeds, episodes, goals, w, config, L, n, rows,
                         x['stuck_spells'] += not was_stuck[i]
                         x['stuck_picks'] += 1
                         x['sd_actor'] += c[j, :n].std(0).mean()
-                        x['sd_flow'] += c[j, n:].std(0).mean()
-                        x['flow_better'] += q[j, n:].max() > q[j, :n].max()
+                        x['sd_flow'] += c[j, n:2 * n].std(0).mean()
+                        x['sd_off'] += c[j, 2 * n:].std(0).mean()
+                        x['flow_better'] += q[j, n:2 * n].max() \
+                            > q[j, :n].max()
+                    else:
+                        x['sd_actor_moving'] += c[j, :n].std(0).mean()
+                        x['sd_off_moving'] += c[j, 2 * n:].std(0).mean()
                     was_stuck[i] = stuck
                     a = choose(variant, stuck, q[j], d[j], r[j], now[i] - N,
                                w[j], n)
@@ -222,7 +257,11 @@ def play(name, st, variants, seeds, episodes, goals, w, config, L, n, rows,
                 for i, o in enumerate(envs.step(acts[:, t], alive=alive)):
                     if o is None:
                         continue
-                    obs[i], x = o[0], stat[i]
+                    x = stat[i]
+                    x['path_stuck' if since[i] >= STUCK else 'path_moving'] \
+                        += np.linalg.norm(o[0][12:15] - obs[i][12:15]) / 10.0
+                    x['steps'] += 1
+                    obs[i] = o[0]
                     xyz = cube_xyz(obs[i], N)
                     placed = int(round(o[1])) + N
                     x['mismatch'] += placed != int(
@@ -275,14 +314,26 @@ def report(name, rows, reasons, N, seeds):
         f'{c}: {100 * np.mean([r["most_in_place"] == c for r in base]):.0f}%'
         for c in range(N + 1)))
     picks = max(tot(base, 'stuck_picks'), 1)
+    free_picks = max(tot(base, 'chunks') - tot(base, 'stuck_picks'), 1)
+    stuck = max(tot(base, 'stuck_steps'), 1)
+    moving = max(tot(base, 'steps') - tot(base, 'stuck_steps'), 1)
     print(f'time stuck {tot(base, "stuck_steps") / eps:.0f} steps per episode, '
-          f'cubes lifted {1000 * tot(base, "lifts") / max(tot(base, "chunks") * 5, 1):.1f} '
+          f'cubes lifted {1000 * tot(base, "lifts") / max(tot(base, "steps"), 1):.1f} '
           f'per 1000 steps, placed cubes lost {tot(base, "lost") / eps:.2f} '
           'per episode')
     print(f'while stuck: spread of the 16 actor chunks '
           f'{tot(base, "sd_actor") / picks:.3f}, of 16 flow chunks '
           f'{tot(base, "sd_flow") / picks:.3f}; critic prefers a flow chunk '
           f'{100 * tot(base, "flow_better") / picks:.0f}% of the time')
+    print(f'gripper travel per 100 steps: stuck '
+          f'{1e4 * tot(base, "path_stuck") / stuck:.1f} cm, not stuck '
+          f'{1e4 * tot(base, "path_moving") / moving:.1f} cm')
+    if OFFLINE:
+        print(f'spread of 16 chunks, trained actor / offline flow policy: '
+              f'stuck {tot(base, "sd_actor") / picks:.3f} / '
+              f'{tot(base, "sd_off") / picks:.3f}, not stuck '
+              f'{tot(base, "sd_actor_moving") / free_picks:.3f} / '
+              f'{tot(base, "sd_off_moving") / free_picks:.3f}')
     if reasons:
         print('cubes not in place at the end: ' + ', '.join(
             f'{r} {100 * reasons.count(r) / len(reasons):.0f}%'
@@ -291,13 +342,13 @@ def report(name, rows, reasons, N, seeds):
           f'times, right {tot(rows, "wm_drop_right"):.0f}; real losses '
           f'{tot(rows, "real_drop"):.0f} of {tot(rows, "chunks"):.0f} chunks')
     print(f'reward/position mismatches {tot(rows, "mismatch"):.0f}')
-    print(f'{"variant":12s} {"solved":>7s} {"most":>6s} {"at end":>7s} '
+    print(f'{"variant":14s} {"solved":>7s} {"most":>6s} {"at end":>7s} '
           f'{"freed":>7s} {"lost":>6s}   most in place by seed')
     for v in VARIANTS:
         rs = [r for r in rows if r['variant'] == v]
         if not rs:
             continue
-        print(f'{v:12s} {100 * np.mean([r["solved"] for r in rs]):6.1f}% '
+        print(f'{v:14s} {100 * np.mean([r["solved"] for r in rs]):6.1f}% '
               f'{np.mean([r["most_in_place"] for r in rs]):6.2f} '
               f'{np.mean([r["at_end"] for r in rs]):7.2f} '
               f'{100 * tot(rs, "freed") / max(tot(rs, "stuck_spells"), 1):6.0f}% '
