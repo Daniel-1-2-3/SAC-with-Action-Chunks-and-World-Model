@@ -25,6 +25,13 @@
 #            samples, plus world-model training) into <task>/offline_sqc,
 #            then sqc (no bonus) and explore (SQC + the 5-step bonus)
 #
+#   fresh      the SQC pair again with a fresh critic (Critic-Free
+#            Pretraining, arXiv 2608.10473): from <task>/offline_sqc, reset
+#            the critic, train on offline data for the paper's warm-up (200k
+#            steps on quadruple, 10k on triple) into <task>_fresh/offline_sqc,
+#            then sqc and explore from there. Needs only
+#            <task>/offline_sqc/engine_offline.ckpt
+#
 # Offline eval every 100k x 50 episodes; online eval every 50k x 50.
 # wandb project exploration, run names cube_<task>_<method>.
 # Output under /workspace/cube/<task>/.
@@ -60,7 +67,7 @@ QUAD_URL=https://rail.eecs.berkeley.edu/datasets/ogbench/cube-quadruple-play-100
 SFX=${ALPHA:+_a$ALPHA}
 AARG=${ALPHA:+--chunk.alpha=$ALPHA}
 
-usage() { echo "usage: $0 data <t4|q> | offline <task> | branch <task> <qc|qc_explore> | all <task> | resume <task> [wandb_run_id] | sqc <task> | sqc_resume <task> [wandb_run_id]   (task: t2 t4 q2 q3 q4)"; exit 1; }
+usage() { echo "usage: $0 data <t4|q> | offline <task> | branch <task> <qc|qc_explore> | all <task> | resume <task> [wandb_run_id] | sqc <task> | fresh <task> | sqc_resume <task> [wandb_run_id]   (task: t2 t4 q2 q3 q4)"; exit 1; }
 
 env_for() {
     case "$1" in
@@ -167,6 +174,29 @@ lookahead)
     wait
     ANALYZE_TASKS=$TASK$SFX $PY analyze_cube.py $OUT > $OUT/$TASK$SFX/analysis.txt 2>&1
     echo "all done: $OUT/$TASK$SFX/analysis.txt"
+    ;;
+fresh)
+    TASK=$2; ENV=$(env_for $TASK); BASE=sqc
+    SRC=$OUT/$TASK$SFX/offline_sqc/engine_offline.ckpt
+    test -f $SRC || { echo "missing $SRC (run: $0 sqc $TASK)"; exit 1; }
+    case "$TASK" in q*) WARM=200000 ;; *) WARM=10000 ;; esac
+    SFX=${SFX}_fresh
+    DIR=$OUT/$TASK$SFX/offline_sqc
+    mkdir -p $DIR
+    $PY train_jax.py --arm=control --seeds=$SEEDS --load=$SRC --resume-offline \
+      --chunk.fresh_critic=True $AARG \
+      --general.env_name=$ENV $(data_args $TASK) \
+      --general.num_offline_steps=$((1000000 + WARM)) --general.num_online_steps=0 \
+      --general.eval_every=$WARM --general.eval_episodes=50 \
+      --general.wandb_mode=online --general.wandb_project=exploration \
+      --general.run_name=cube_${TASK}${SFX}_offline_sqc \
+      --general.out_dir=$DIR \
+      > $DIR.log 2>&1 || { echo "warm-up failed: see $DIR.log"; exit 1; }
+    branch $TASK sqc &
+    branch $TASK explore &
+    wait
+    ANALYZE_TASKS=$TASK$SFX $PY analyze_cube.py $OUT > $OUT/$TASK$SFX/analysis_sqc.txt 2>&1
+    echo "all done: $OUT/$TASK$SFX/analysis_sqc.txt"
     ;;
 sqc|sqc_resume)
     TASK=$2; env_for $TASK > /dev/null; BASE=sqc

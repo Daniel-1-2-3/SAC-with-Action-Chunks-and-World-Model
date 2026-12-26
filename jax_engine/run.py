@@ -560,6 +560,7 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
                    'num_online_steps': int(general.num_online_steps),
                    'num_offline_steps': int(general.num_offline_steps),
                    'chunk_alpha': float(config.chunk.alpha),
+                   'fresh_critic': bool(config.chunk.fresh_critic),
                    'qc_num_samples': int(config.chunk.qc_num_samples),
                    'engine': 'jax'}, f, indent=2)
     start_time = time.time()
@@ -1056,6 +1057,8 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
     ARM_GROUPS = {'control': 'fql', 'explore_v1': 'fql', 'qc': 'qc',
                   'qc_wm': 'qc_wm', 'qc_explore': 'qc_wm'}
 
+    assert load_ckpt is not None or not bool(config.chunk.fresh_critic), \
+        'chunk.fresh_critic needs --load'
     if load_ckpt is not None:
         loaded, extra = je.load_checkpoint(load_ckpt)
         ckpt_arm = extra['arm']
@@ -1070,6 +1073,11 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
             (extra['seeds'], seeds)
         assert extra['replay_n_added'] == 0, \
             'branching expects an OFFLINE checkpoint (no online data)'
+        if bool(config.chunk.fresh_critic):
+            assert resume_offline, 'chunk.fresh_critic needs --resume-offline'
+            loaded = je.with_fresh_critic(loaded, stacked)
+            print('critic, target critic and critic optimizer reset to their '
+                  'initial values')
         stacked = loaded
         n_updates = extra['n_updates']
         for g, st in zip(gens, extra['gen_states']):

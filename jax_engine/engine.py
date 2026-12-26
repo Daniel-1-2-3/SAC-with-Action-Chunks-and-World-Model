@@ -79,6 +79,17 @@ def init_stacked(seeds, obs_dim, action_dim, qc_cfg, wm_cfg, num_dyn):
     return jax.tree.map(lambda *xs: jnp.stack(xs), *states)
 
 
+def with_fresh_critic(loaded, init):
+    """ The loaded state with the critic, its target and its Adam state taken
+        from `init` (init_stacked's own values for the same seeds). """
+    out = dict(loaded)
+    out['qc'] = {**loaded['qc'], 'critic': init['qc']['critic'],
+                 'critic_target': init['qc']['critic_target']}
+    out['opt'] = {**loaded['opt'], 'qc': {**loaded['opt']['qc'],
+                                          'critic': init['opt']['qc']['critic']}}
+    return out
+
+
 # ------------------------------------------------------------ noise makers
 
 def qc_noise(key, batch_size, chunk_dim):

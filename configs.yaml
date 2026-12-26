@@ -162,6 +162,12 @@ defaults:
     # (qc repo agents/acfql.py:339, config.actor_num_samples). The other
     # arms never read this key; the qc arm never reads select_n or alpha.
     qc_num_samples: 32
+    # Critic-Free Pretraining's fresh critic (arXiv 2608.10473, Algorithm 2).
+    # Only with --load=<finished offline checkpoint> --resume-offline: the
+    # critic, its target and its Adam state go back to their initial values,
+    # then the usual offline updates run on to num_offline_steps (the paper's
+    # warm-up). The policy networks and the world model carry on as loaded.
+    fresh_critic: False
     # Observation slice holding the end-effector xyz, for eval/coherence.
     # Measured on cube-single and cube-double.
     eef_slice: [12, 15]
