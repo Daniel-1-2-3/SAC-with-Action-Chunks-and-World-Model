@@ -4,7 +4,10 @@
     Reads checkpoints only; trains nothing. Writes one row per episode.
 
     Usage: python -m jax_engine.checks.final_eval ENV EPISODES OUT_CSV CKPT...
-    A checkpoint is named after its folder. """
+    A checkpoint is named after its folder.
+    FLOW=1 in the environment also plays every SQC checkpoint the way QC picks
+    (best of 32 flow samples, same critic), as <name>_flow: whether the critic
+    or the one-step actor is what limits it. """
 
 import os
 
@@ -19,7 +22,8 @@ from jax_engine.checks.bonus_cost import free_gb
 
 
 def main(env_name, episodes, out_csv, paths):
-    free, need = free_gb(), 6 + 6 * len(paths)
+    free, need = free_gb(), 6 + 6 * len(paths) * (
+        2 if os.environ.get('FLOW') == '1' else 1)
     print(f'free RAM {free:.0f} GB')
     if free < need:
         raise SystemExit(f'under {need} GB free: not starting, it could crash '
@@ -33,17 +37,22 @@ def main(env_name, episodes, out_csv, paths):
 
     root = pathlib.Path(__file__).resolve().parents[2]
     config = load_config(root, [f'--general.env_name={env_name}'])
-    names = [pathlib.Path(p).parent.name for p in paths]
-    loaded = [je.load_checkpoint(p) for p in paths]
+    runs = [(pathlib.Path(p).parent.name, je.load_checkpoint(p), False)
+            for p in paths]
+    if os.environ.get('FLOW') == '1':
+        runs += [(n + '_flow', x, True) for n, x, _ in runs
+                 if x[1]['arm'] not in jrun.QC_ARMS]
+    names = [n for n, _, _ in runs]
+    loaded = [x for _, x, _ in runs]
     seeds = loaded[0][1]['seeds']
-    S, M = len(seeds), len(paths)
+    S, M = len(seeds), len(runs)
     assert all(x['seeds'] == seeds for _, x in loaded)
     envs = jrun.ParallelEnvs(config.general, seeds * M)
     L, A = int(config.chunk.chunk_len), envs.action_dim
     qc_cfg, _ = jrun.cfgs_from_config(config, A)
     fns = []
-    for name, (_, extra) in zip(names, loaded):
-        qc = extra['arm'] in jrun.QC_ARMS
+    for name, (_, extra), flow in runs:
+        qc = flow or extra['arm'] in jrun.QC_ARMS
         cfg = {'n_candidates': int(config.chunk.qc_num_samples if qc
                                    else config.chunk.select_n), 'beta': 0.0}
         if qc:
