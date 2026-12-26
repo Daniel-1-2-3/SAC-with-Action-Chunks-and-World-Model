@@ -55,6 +55,11 @@ BASE=qc
 QUAD_DIR=/workspace/datasets/cube-quadruple-10m
 QUAD_URL=https://rail.eecs.berkeley.edu/datasets/ogbench/cube-quadruple-play-100m-v0
 
+# ALPHA=<value> in the environment trains the sqc stages with that alpha
+# instead of 300, as a separate task folder and wandb name: <task>_a<value>.
+SFX=${ALPHA:+_a$ALPHA}
+AARG=${ALPHA:+--chunk.alpha=$ALPHA}
+
 usage() { echo "usage: $0 data <t4|q> | offline <task> | branch <task> <qc|qc_explore> | all <task> | resume <task> [wandb_run_id] | sqc <task> | sqc_resume <task> [wandb_run_id]   (task: t4 q2 q3 q4)"; exit 1; }
 
 env_for() {
@@ -79,7 +84,7 @@ offline() {
     sqc) NAME=offline_sqc; ARM=control ;;
     *)   NAME=offline;     ARM=qc_wm ;;
     esac
-    DIR=$OUT/$TASK/$NAME
+    DIR=$OUT/$TASK$SFX/$NAME
     mkdir -p $DIR
     EXTRA=""
     WENV=""
@@ -90,13 +95,13 @@ offline() {
         test -f $DIR/engine_latest.ckpt || { echo "no $DIR/engine_latest.ckpt to resume from"; exit 1; }
         EXTRA="--load=$DIR/engine_latest.ckpt --resume-offline"
     fi
-    env $WENV $PY train_jax.py --arm=$ARM --seeds=$SEEDS $EXTRA \
+    env $WENV $PY train_jax.py --arm=$ARM --seeds=$SEEDS $EXTRA $AARG \
       --general.env_name=$ENV $(data_args $TASK) \
       --general.num_offline_steps=1000000 --general.num_online_steps=0 \
       --general.eval_every=100000 --general.eval_episodes=50 \
       --general.save_every=100000 --general.offline_save_every=100000 \
       --general.wandb_mode=online --general.wandb_project=exploration \
-      --general.run_name=cube_${TASK}_${NAME} \
+      --general.run_name=cube_${TASK}${SFX}_${NAME} \
       --general.out_dir=$DIR \
       >> $DIR.log 2>&1
 }
@@ -112,17 +117,17 @@ branch() {
     explore)    ARM=explore_v1; NAME=offline_sqc ;;
     *)          usage ;;
     esac
-    OFFCKPT=$OUT/$TASK/$NAME/engine_offline.ckpt
+    OFFCKPT=$OUT/$TASK$SFX/$NAME/engine_offline.ckpt
     test -f $OFFCKPT || { echo "missing $OFFCKPT (run: $0 offline $TASK)"; exit 1; }
-    DIR=$OUT/$TASK/$METHOD
+    DIR=$OUT/$TASK$SFX/$METHOD
     mkdir -p $DIR
-    $PY train_jax.py --arm=$ARM --seeds=$SEEDS --load=$OFFCKPT $MARGS \
+    $PY train_jax.py --arm=$ARM --seeds=$SEEDS --load=$OFFCKPT $MARGS $AARG \
       --general.env_name=$ENV $(data_args $TASK) \
       --general.num_offline_steps=1000000 --general.num_online_steps=1000000 \
       --general.eval_every=50000 --general.eval_episodes=50 \
       --general.save_every=100000 \
       --general.wandb_mode=online --general.wandb_project=exploration \
-      --general.run_name=cube_${TASK}_${METHOD} \
+      --general.run_name=cube_${TASK}${SFX}_${METHOD} \
       --general.out_dir=$DIR \
       > $DIR.log 2>&1
 }
@@ -159,28 +164,28 @@ lookahead)
     branch $TASK qc_explore_mid &
     branch $TASK qc_explore_far &
     wait
-    ANALYZE_TASKS=$TASK $PY analyze_cube.py $OUT > $OUT/$TASK/analysis.txt 2>&1
-    echo "all done: $OUT/$TASK/analysis.txt"
+    ANALYZE_TASKS=$TASK$SFX $PY analyze_cube.py $OUT > $OUT/$TASK$SFX/analysis.txt 2>&1
+    echo "all done: $OUT/$TASK$SFX/analysis.txt"
     ;;
 sqc|sqc_resume)
     TASK=$2; env_for $TASK > /dev/null; BASE=sqc
     if [ "$1" = sqc_resume ]; then offline $TASK resume "$3"; else offline $TASK; fi
-    test -f $OUT/$TASK/offline_sqc/engine_offline.ckpt || { echo "offline failed: see $OUT/$TASK/offline_sqc.log"; exit 1; }
+    test -f $OUT/$TASK$SFX/offline_sqc/engine_offline.ckpt || { echo "offline failed: see $OUT/$TASK$SFX/offline_sqc.log"; exit 1; }
     branch $TASK sqc &
     branch $TASK explore &
     wait
-    ANALYZE_TASKS=$TASK $PY analyze_cube.py $OUT > $OUT/$TASK/analysis_sqc.txt 2>&1
-    echo "all done: $OUT/$TASK/analysis_sqc.txt"
+    ANALYZE_TASKS=$TASK$SFX $PY analyze_cube.py $OUT > $OUT/$TASK$SFX/analysis_sqc.txt 2>&1
+    echo "all done: $OUT/$TASK$SFX/analysis_sqc.txt"
     ;;
 all|resume)
     TASK=$2; env_for $TASK > /dev/null
     if [ "$1" = resume ]; then offline $TASK resume "$3"; else offline $TASK; fi
-    test -f $OUT/$TASK/offline/engine_offline.ckpt || { echo "offline failed: see $OUT/$TASK/offline.log"; exit 1; }
+    test -f $OUT/$TASK$SFX/offline/engine_offline.ckpt || { echo "offline failed: see $OUT/$TASK$SFX/offline.log"; exit 1; }
     branch $TASK qc &
     branch $TASK qc_explore &
     wait
-    ANALYZE_TASKS=$TASK $PY analyze_cube.py $OUT > $OUT/$TASK/analysis.txt 2>&1
-    echo "all done: $OUT/$TASK/analysis.txt"
+    ANALYZE_TASKS=$TASK$SFX $PY analyze_cube.py $OUT > $OUT/$TASK$SFX/analysis.txt 2>&1
+    echo "all done: $OUT/$TASK$SFX/analysis.txt"
     ;;
 *)  usage ;;
 esac
