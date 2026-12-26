@@ -44,7 +44,7 @@
 
 set -e
 cd "$(dirname "$(readlink -f "$0")")"
-PY=/workspace/jax_venv_mj331/bin/python
+PY=${PY:-/workspace/jax_venv_mj331/bin/python}
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
 export XLA_FLAGS=--xla_gpu_deterministic_ops=true
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
