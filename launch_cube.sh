@@ -1,5 +1,5 @@
 #!/bin/bash
-# QC vs QC + explore on OGBench cube-triple task 4 (t4) and
+# QC vs QC + explore on OGBench cube-triple tasks 2/4 (t2, t4) and
 # cube-quadruple tasks 2/3/4 with the 10M dataset (q2, q3, q4), 3 seeds
 # each.
 #
@@ -35,7 +35,7 @@
 # Output under /workspace/cube/<task>/.
 #
 # Usage:
-#   bash launch_cube.sh data t4             # or: data q (both quadruple tasks)
+#   bash launch_cube.sh data t4             # also for t2; or: data q (both quadruple tasks)
 #   bash launch_cube.sh offline t4
 #   bash launch_cube.sh branch t4 qc        # and: branch t4 qc_explore
 #   bash launch_cube.sh all t4              # all of the above, in order
@@ -65,10 +65,11 @@ QUAD_URL=https://rail.eecs.berkeley.edu/datasets/ogbench/cube-quadruple-play-100
 SFX=${ALPHA:+_a$ALPHA}
 AARG=${ALPHA:+--chunk.alpha=$ALPHA}
 
-usage() { echo "usage: $0 data <t4|q> | offline <task> | branch <task> <qc|qc_explore> | all <task> | resume <task> [wandb_run_id] | sqc <task> | switch <task> | sqc_resume <task> [wandb_run_id]   (task: t4 q2 q3 q4)"; exit 1; }
+usage() { echo "usage: $0 data <t4|q> | offline <task> | branch <task> <qc|qc_explore> | all <task> | resume <task> [wandb_run_id] | sqc <task> | switch <task> | sqc_resume <task> [wandb_run_id]   (task: t2 t4 q2 q3 q4)"; exit 1; }
 
 env_for() {
     case "$1" in
+    t2) echo cube-triple-play-singletask-task2-v0 ;;
     t4) echo cube-triple-play-singletask-task4-v0 ;;
     q2) echo cube-quadruple-play-singletask-task2-v0 ;;
     q3) echo cube-quadruple-play-singletask-task3-v0 ;;
