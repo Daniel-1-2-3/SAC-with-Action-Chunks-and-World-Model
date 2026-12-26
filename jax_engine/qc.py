@@ -64,6 +64,26 @@ def bc_flow_loss(bc_flow_p, bc_feat, bc_chunk, bc_valid, bc_z0, bc_t,
     return sq.mean()
 
 
+def onestep_actor_losses(params, feat, distill_noise, cfg):
+    """ The one-step actor's two terms (:246-257): distillation toward the
+        BC flow's own output for the same noise, and minus the critic's
+        value of its clipped chunk. Only actor_onestep_flow gets a gradient.
+        Returns (distill_loss, q_loss). """
+    # compute_flow_actions is @torch.no_grad in the reference (:166):
+    # the distill target carries no gradient.
+    target_flow_chunk = sg(flow_actions(params['actor_bc_flow'], feat,
+                                        distill_noise, cfg['flow_steps']))
+    actor_chunk = jn.actor_vf_apply(params['actor_onestep_flow'], feat,
+                                    distill_noise)
+    distill_loss = ((actor_chunk - target_flow_chunk) ** 2).mean()
+    clipped = jnp.clip(actor_chunk, -1.0, 1.0)
+    # Critic parameters frozen for the Q term (:253-257): gradient reaches
+    # the one-step actor through the action input only.
+    q = agg(jn.critic_apply(sg(params['critic']), feat, clipped),
+            cfg['q_agg'])
+    return distill_loss, -q.mean()
+
+
 def qc_losses(params, feat, chunk, target_q, valid, bc_feat, bc_chunk,
               bc_valid, noise, cfg):
     """ The combined loss of ChunkAgent.update (:238-259), from one set of
@@ -76,20 +96,8 @@ def qc_losses(params, feat, chunk, target_q, valid, bc_feat, bc_chunk,
     bc = bc_flow_loss(params['actor_bc_flow'], bc_feat, bc_chunk, bc_valid,
                       noise['bc_z0'], noise['bc_t'], cfg['chunk_len'],
                       cfg['action_dim'])
-    # compute_flow_actions is @torch.no_grad in the reference (:166):
-    # the distill target carries no gradient.
-    target_flow_chunk = sg(flow_actions(params['actor_bc_flow'], feat,
-                                        noise['distill_noise'],
-                                        cfg['flow_steps']))
-    actor_chunk = jn.actor_vf_apply(params['actor_onestep_flow'], feat,
-                                    noise['distill_noise'])
-    distill_loss = ((actor_chunk - target_flow_chunk) ** 2).mean()
-    clipped = jnp.clip(actor_chunk, -1.0, 1.0)
-    # Critic parameters frozen for the Q term (:253-257): gradient reaches
-    # the one-step actor through the action input only.
-    q = agg(jn.critic_apply(sg(params['critic']), feat, clipped),
-            cfg['q_agg'])
-    q_loss = -q.mean()
+    distill_loss, q_loss = onestep_actor_losses(
+        params, feat, noise['distill_noise'], cfg)
     actor_loss = bc + cfg['alpha'] * distill_loss + q_loss
     total = critic_loss + actor_loss
     return total, {'critic_loss': critic_loss, 'actor_loss': actor_loss,

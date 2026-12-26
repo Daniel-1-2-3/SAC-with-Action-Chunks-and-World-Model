@@ -25,6 +25,11 @@
 #            samples, plus world-model training) into <task>/offline_sqc,
 #            then sqc (no bonus) and explore (SQC + the 5-step bonus)
 #
+#   switch     QC for the first SWITCH online steps (default 300000), then SQC
+#            in the same run (--arm=qc_sqc). SQC's one-step actor trains in
+#            the background before the switch. Needs only
+#            <task>/offline/engine_offline.ckpt
+#
 # Offline eval every 100k x 50 episodes; online eval every 50k x 50.
 # wandb project exploration, run names cube_<task>_<method>.
 # Output under /workspace/cube/<task>/.
@@ -60,7 +65,7 @@ QUAD_URL=https://rail.eecs.berkeley.edu/datasets/ogbench/cube-quadruple-play-100
 SFX=${ALPHA:+_a$ALPHA}
 AARG=${ALPHA:+--chunk.alpha=$ALPHA}
 
-usage() { echo "usage: $0 data <t4|q> | offline <task> | branch <task> <qc|qc_explore> | all <task> | resume <task> [wandb_run_id] | sqc <task> | sqc_resume <task> [wandb_run_id]   (task: t4 q2 q3 q4)"; exit 1; }
+usage() { echo "usage: $0 data <t4|q> | offline <task> | branch <task> <qc|qc_explore> | all <task> | resume <task> [wandb_run_id] | sqc <task> | switch <task> | sqc_resume <task> [wandb_run_id]   (task: t4 q2 q3 q4)"; exit 1; }
 
 env_for() {
     case "$1" in
@@ -113,6 +118,7 @@ branch() {
     qc_explore) ARM=qc_explore ;;
     qc_explore_mid) ARM=qc_explore; MARGS="--wm_explore.novelty_horizon_steps=50" ;;
     qc_explore_far) ARM=qc_explore; MARGS="--wm_explore.novelty_horizon_steps=200" ;;
+    qc_sqc)     ARM=qc_sqc; MARGS="--chunk.sqc_switch_step=${SWITCH:-300000}" ;;
     sqc)        ARM=control;    NAME=offline_sqc ;;
     explore)    ARM=explore_v1; NAME=offline_sqc ;;
     *)          usage ;;
@@ -166,6 +172,12 @@ lookahead)
     wait
     ANALYZE_TASKS=$TASK$SFX $PY analyze_cube.py $OUT > $OUT/$TASK$SFX/analysis.txt 2>&1
     echo "all done: $OUT/$TASK$SFX/analysis.txt"
+    ;;
+switch)
+    TASK=$2; env_for $TASK > /dev/null
+    branch $TASK qc_sqc
+    ANALYZE_TASKS=$TASK $PY analyze_cube.py $OUT > $OUT/$TASK/analysis_switch.txt 2>&1
+    echo "all done: $OUT/$TASK/analysis_switch.txt"
     ;;
 sqc|sqc_resume)
     TASK=$2; env_for $TASK > /dev/null; BASE=sqc

@@ -194,6 +194,59 @@ def make_qc_bestofn_update_fn(qc_cfg, return_next_chunk=False):
     return jax.jit(jax.vmap(qc_one))
 
 
+def init_background_actor_opt(stacked):
+    """ arm qc_sqc: a fresh Adam state for the one-step actor. The shared
+        actor Adam has already counted the offline steps with zero gradients
+        for this net, so using it here would skip Adam's early-step
+        correction and make the first updates several times too large. """
+    one = stacked['qc']['actor_onestep_flow']
+    return {**stacked, 'onestep_opt': jax.vmap(optim.adam_init)(one)}
+
+
+def make_background_actor_fn(qc_cfg):
+    """ arm qc_sqc before the switch: SQC's one-step actor trains on the
+        side with exactly its SQC loss (alpha * distillation - critic value)
+        against the current QC flow and critic. Only actor_onestep_flow and
+        its own Adam state change, so QC's training is untouched. Called
+        before the QC update, i.e. on pre-update parameters, as in the joint
+        SQC update. """
+    chunk_dim = qc_cfg['action_dim'] * qc_cfg['chunk_len']
+
+    def one(state, batch, key):
+        noise = jax.random.normal(key, (batch['obs'].shape[0], chunk_dim))
+
+        def loss_fn(actor):
+            distill, q_loss = jqc.onestep_actor_losses(
+                {**state['qc'], 'actor_onestep_flow': actor}, batch['obs'],
+                noise, qc_cfg)
+            return qc_cfg['alpha'] * distill + q_loss, {
+                'onestep_distill_loss': distill, 'onestep_q': -q_loss}
+
+        actor = state['qc']['actor_onestep_flow']
+        grads, parts = jax.grad(loss_fn, has_aux=True)(actor)
+        actor, opt = optim.adam_step(actor, grads, state['onestep_opt'],
+                                     qc_cfg['lr'])
+        return {**state, 'qc': {**state['qc'], 'actor_onestep_flow': actor},
+                'onestep_opt': opt}, parts
+
+    return jax.jit(jax.vmap(one))
+
+
+def switch_to_sqc(stacked):
+    """ arm qc_sqc at the switch: the background actor's Adam averages move
+        into the shared actor Adam that the SQC update uses. Networks, critic
+        and every other optimizer state carry on as they are. """
+    state = dict(stacked)
+    one = state.pop('onestep_opt')
+    actor = state['opt']['qc']['actor']
+    merged = {'step': actor['step'],
+              **{k: {**actor[k], 'actor_onestep_flow': one[k]}
+                 for k in ('m', 'v')}}
+    state['opt'] = {**state['opt'],
+                    'qc': {**state['opt']['qc'], 'actor': merged}}
+    return state
+
+
 def make_select_fn(qc_cfg, sel_cfg):
     """ Jitted, vmapped decision: per seed, n candidates from the one-step
         actor at the seed's state, critic best-of-n plus (explore arm,
