@@ -22,8 +22,8 @@ from jax_engine.checks.bonus_cost import free_gb
 
 
 def main(env_name, episodes, out_csv, paths):
-    free, need = free_gb(), 6 + 6 * len(paths) * (
-        2 if os.environ.get('FLOW') == '1' else 1)
+    free, need = free_gb(), 7 + 3 * len(paths) * (
+        2 if os.environ.get('FLOW') == '1' else 1)  # measured: 0.7 GB per env
     print(f'free RAM {free:.0f} GB')
     if free < need:
         raise SystemExit(f'under {need} GB free: not starting, it could crash '
