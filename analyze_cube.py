@@ -1,26 +1,17 @@
 """ Analysis for the cube runs (launch_cube.sh): per task, method and seed,
-    every eval row, the mean and final eval success; the paired per-seed
+    every eval row, the mean and final eval success; and the paired per-seed
     differences of each exploration version against its own backbone
-    (qc_explore vs qc, explore vs sqc); and, for sqc/explore runs launched
-    with the bonus diagnostics on, the 100k-step diagnostic blocks
-    (fraction of picks changed, value given up, pick rank, bonus spread /
-    sigma_Q, sigma_Q, mean d, prediction error and its correlation with d,
-    probe d / prediction error on the fixed offline vs rolling online sets,
-    the counterfactual pick, the world-model loss split). Everything read
-    from files the runs wrote.
+    (qc_explore vs qc, explore vs sqc). Everything read from files the runs
+    wrote.
 
     Usage: python analyze_cube.py [/workspace/cube]
     ANALYZE_TASKS=t4,t3 selects tasks (default t4).
 """
 
 import csv
-import glob
-import json
 import os
 import pathlib
 import sys
-
-import numpy as np
 
 TASKS = tuple(os.environ.get('ANALYZE_TASKS', 't4').split(','))
 METHODS = ('qc', 'qc_explore', 'qc_explore_mid', 'qc_explore_far', 'qcfql',
@@ -29,87 +20,11 @@ PAIRS = (('qc_explore', 'qc'), ('qc_explore_mid', 'qc'),
          ('qc_explore_far', 'qc'), ('qc_explore_mid', 'qc_explore'),
          ('qc_explore_far', 'qc_explore'), ('explore', 'sqc'))
 SEEDS = (0, 1, 2)
-BLOCK = 100_000
+
 
 def read_eval(path):
     with open(path) as f:
         return list(csv.DictReader(f))
-
-
-def load_diag_blocks(seed_dir):
-    """ Per-100k-block stats from the decision shards (+ probe and
-        wm-split rows). Rows are ACCUMULATED per block across every shard
-        first and the stats computed once from the concatenation -- a
-        block spanning two shards is one block (the old per-shard
-        r.update overwrote it; proven fixed by
-        checks/analyze_blocks_check). Also computes, per decision, the
-        counterfactual pick cf_idx = argmax(critic_scores + bonus_vec):
-        for sqc the pick explore's rule WOULD have made; for explore a
-        cross-check that should equal the logged pick up to float-rounding
-        ties (reported as cf_vs_logged_mismatch). """
-    acc = {}
-    keys = ('changed', 'value_given_up', 'rank', 'ratio', 'sigma_q',
-            'd_mean', 'exec_pred_error', 'exec_d', 'idx', 'crit_idx',
-            'stage', 'critic_scores', 'bonus_vec')
-    for sh in sorted(glob.glob(str(seed_dir / 'diag' / 'decisions_*.npz'))):
-        d = np.load(sh)
-        b = (d['step'] // BLOCK).astype(int)
-        for blk in np.unique(b):
-            m = b == blk
-            a = acc.setdefault(int(blk), {k: [] for k in keys})
-            for k in keys:
-                a[k].append(d[k][m])
-    blocks = {}
-    for blk, a in acc.items():
-        c = {k: np.concatenate(v) for k, v in a.items()}
-        cs = c['critic_scores'].astype(np.float64)
-        bv = c['bonus_vec'].astype(np.float64)
-        cf = np.argmax(cs + bv, axis=1)
-        crit = c['crit_idx'].astype(int)
-        rows = np.arange(len(cf))
-        order = np.argsort(-cs, axis=1, kind='stable')
-        cf_rank = np.argmax(order == cf[:, None], axis=1)
-        fin = np.isfinite(c['exec_pred_error'])
-        entry = {
-            'n': len(cf),
-            'frac_changed': float(c['changed'].mean()),
-            'value_given_up': float(c['value_given_up'].mean()),
-            'rank': float(c['rank'].mean()),
-            'ratio': float(c['ratio'].mean()),
-            'sigma_q': float(c['sigma_q'].mean()),
-            'd_mean': float(c['d_mean'].mean()),
-            'pred_err': (float(c['exec_pred_error'][fin].mean())
-                         if fin.any() else float('nan')),
-            'corr_d_err': float('nan'),
-            'stage': c['stage'],
-            'cf_frac_changed': float((cf != crit).mean()),
-            'cf_value_given_up': float(
-                (cs[rows, crit] - cs[rows, cf]).mean()),
-            'cf_rank': float(cf_rank.mean()),
-            'cf_vs_logged_mismatch': float(
-                (cf != c['idx'].astype(int)).mean()),
-        }
-        if fin.sum() > 2:
-            x = c['exec_d'][fin]
-            y = c['exec_pred_error'][fin]
-            if x.std() > 0 and y.std() > 0:
-                entry['corr_d_err'] = float(np.corrcoef(x, y)[0, 1])
-        blocks[blk] = entry
-    probe = seed_dir / 'diag' / 'probe.jsonl'
-    if probe.exists():
-        for line in open(probe):
-            row = json.loads(line)
-            blk = int(row['step'] // BLOCK)
-            if blk in blocks:
-                blocks[blk].setdefault('probes', []).append(row)
-    split = seed_dir / 'diag' / 'wm_split.jsonl'
-    if split.exists():
-        for line in open(split):
-            row = json.loads(line)
-            blk = int(row['step'] // BLOCK)
-            if blk in blocks:
-                blocks[blk].setdefault('splits', []).append(row)
-    return blocks
 
 
 def main(base):
@@ -154,63 +69,6 @@ def main(base):
                       f'diff {va - vb:+.4f}')
             print(f'  seeds where {ex} > {bb}: {wins}/{len(common)}')
 
-        for method in ('sqc', 'explore'):
-            for s in SEEDS:
-                sd = base / task / method / f'seed{s}'
-                if not (sd / 'diag').exists():
-                    continue
-                blocks = load_diag_blocks(sd)
-                if not blocks:
-                    continue
-                print(f'\n===== {task}/{method}/seed{s}: diagnostics in '
-                      f'{BLOCK // 1000}k-step blocks =====')
-                print(f'{"blk":>4} {"n":>6} {"chg":>6} {"give_up":>9} '
-                      f'{"rank":>5} {"bon/sq":>8} {"sigma_q":>8} '
-                      f'{"d_mean":>9} {"prederr":>9} {"corr":>6} '
-                      f'{"d_off":>9} {"d_on":>9}')
-                for blk in sorted(blocks):
-                    r = blocks[blk]
-                    probes = r.get('probes', [])
-
-                    def pmean(key):
-                        vals = [p[key] for p in probes if key in p]
-                        return float(np.mean(vals)) if vals \
-                            else float('nan')
-
-                    print(f'{blk:>4} {r["n"]:>6} '
-                          f'{r["frac_changed"]:>6.3f} '
-                          f'{r["value_given_up"]:>9.4f} '
-                          f'{r["rank"]:>5.2f} {r["ratio"]:>8.4f} '
-                          f'{r["sigma_q"]:>8.4f} {r["d_mean"]:>9.3e} '
-                          f'{r["pred_err"]:>9.3e} {r["corr_d_err"]:>6.2f} '
-                          f'{pmean("offline_d"):>9.3e} '
-                          f'{pmean("online_d"):>9.3e}')
-                    print(f'       probe pred error: offline '
-                          f'{pmean("offline_pred_error"):.3e}  online '
-                          f'{pmean("online_pred_error"):.3e}')
-                    cf_note = (f'  cf_vs_logged_mismatch '
-                               f'{r["cf_vs_logged_mismatch"]:.4f}'
-                               if method == 'explore' else '')
-                    print(f'       counterfactual: frac_changed '
-                          f'{r["cf_frac_changed"]:.3f}  value_given_up '
-                          f'{r["cf_value_given_up"]:.4f}  rank '
-                          f'{r["cf_rank"]:.2f}{cf_note}')
-                    splits = r.get('splits', [])
-
-                    def smean(key):
-                        vals = [s[key] for s in splits
-                                if s.get(key) is not None]
-                        return float(np.mean(vals)) if vals \
-                            else float('nan')
-
-                    if splits:
-                        print(f'       wm split: cons fon '
-                              f'{smean("cons_forced_online"):.3e} / roff '
-                              f'{smean("cons_ring_offline"):.3e} / ron '
-                              f'{smean("cons_ring_online"):.3e}   rew fon '
-                              f'{smean("rew_forced_online"):.3e} / roff '
-                              f'{smean("rew_ring_offline"):.3e} / ron '
-                              f'{smean("rew_ring_online"):.3e}')
     return 0
 
 

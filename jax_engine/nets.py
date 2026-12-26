@@ -317,12 +317,6 @@ def next_all(p, z, action, simnorm_dim=8):
                           out_act='simnorm', simnorm_dim=simnorm_dim)
 
 
-def next_mean(p, z, action, simnorm_dim=8):
-    """ model.py:301-306: the ensemble mean (convex, stays on simplices). """
-    preds = next_all(p, z, action, simnorm_dim)
-    return preds[0] if preds.shape[0] == 1 else preds.mean(0)
-
-
 def reward_logits(p, z, action):
     return tdmpc_mlp_apply(p['reward'], jnp.concatenate([z, action], -1))
 

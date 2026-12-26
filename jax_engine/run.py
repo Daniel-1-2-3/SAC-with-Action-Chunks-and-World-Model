@@ -513,21 +513,6 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
     assert wm_online_min_rows >= 0, wm_online_min_rows
     wm_gens = [np.random.default_rng(1_000_000_007 + int(s)) for s in seeds]
 
-    # Bonus diagnostics (the robomimic brief's Part 4): LOG-ONLY, built
-    # only when JAX_ENGINE_BONUS_DIAG is set for a control/explore_v1 run.
-    # Everything it computes runs in its own jitted functions on the same
-    # inputs the decision path consumed; its only RNGs are dedicated ones
-    # (see jax_engine/diag.py). With the env var unset, nothing below
-    # changes and no file is touched.
-    diag = None
-    if os.environ.get('JAX_ENGINE_BONUS_DIAG') \
-            and arm_name in ('control', 'explore_v1'):
-        from jax_engine import diag as jdg
-        diag = jdg.BonusDiag(
-            out_dir, seeds, qc_cfg, wm_cfg, chunk_len, action_dim,
-            int(config.chunk.select_n), float(config.wm_explore.beta),
-            offline, lambda s, j: _folded_key(11, (s, j)), None)
-
     eval_csvs = [SeedCSV(out_dir / f'seed{s}' / 'eval_log.csv',
                          EVAL_CSV_FIELDS,
                          {'arm': arm_name, 'env': general.env_name,
@@ -802,12 +787,6 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
             keys = jnp.stack([train_step_key(2, int(s),
                                              phase_key + step_index)
                               for s in seeds])
-            if diag is not None and on and phase_key != 0:
-                # PRE-update params: the split decomposes the same loss
-                # the update minimises (and wparts reports).
-                n_on = 0 if on_starts is None else int(on_starts.shape[-1])
-                diag.on_wm_batch(stacked, wb, ring, n_on, replay,
-                                 int(t.horizon), log_step)
             stacked, wparts = wm_step(stacked, wb, keys)
             if on:
                 for k in ('loss_total', 'loss_consistency', 'loss_reward',
@@ -1143,20 +1122,10 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
         calibrate()
     if nov_discount > 0.0 and int(general.num_online_steps) > 0:
         pretrain_novelty(int(config.wm_explore.novelty_pretrain_steps))
-    if diag is not None:
-        if arm_name == 'explore_v1' and cal['w'] is not None:
-            diag.set_w(np.asarray(cal['w']), source='explore')
-        elif arm_name == 'control':
-            # sqc counterfactual: w exactly as explore would calibrate it
-            # (dedicated RNG streams a control run never touches).
-            diag.calibrate_counterfactual(stacked)
     run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
                qc_step, wm_step, select_fn, bandits, gens, eval_csvs,
                ep_csvs, decide, run_eval, save, train_updates,
-               offline_steps, chunk_len, action_dim, wlog,
-               diag=diag, stacked_getter=lambda: stacked)
-    if diag is not None:
-        diag.close()
+               offline_steps, chunk_len, action_dim, wlog)
     envs.close()
     if replay.wm_online_windows_checked:
         print(f'wm online windows checked by the bounds assert: '
@@ -1169,8 +1138,7 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
 def run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
                qc_step, wm_step, select_fn, bandits, gens, eval_csvs,
                ep_csvs, decide, run_eval, save, train_updates,
-               offline_steps, chunk_len, action_dim, wlog, diag=None,
-               stacked_getter=None):
+               offline_steps, chunk_len, action_dim, wlog):
     general = config.general
     S = len(seeds)
     obs = envs.reset(seeds=seeds)
@@ -1186,10 +1154,6 @@ def run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
     # rule as the ep_csvs field list in run()).
     beta_rt = float(config.wm_explore.beta) if arm_name in EXPLORE_ARMS \
         else 0.0
-    # 10k per the brief; the env var is a CHECK-ONLY override so smoke
-    # runs can exercise the probe path.
-    jdg_probe_every = int(os.environ.get('JAX_ENGINE_DIAG_PROBE_EVERY',
-                                         10_000))
     for b in bandits:
         b.begin_episode()
 
@@ -1222,11 +1186,6 @@ def run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
             fresh, changed, bonus_mean, aux = decide(obs, keys,
                                                      collecting=True)
             decision_counter += 1
-            if diag is not None:
-                diag.on_decision(stacked_getter(), obs, keys, aux,
-                                 [pos[i] >= chunk_len for i in range(S)],
-                                 offline_steps + global_step,
-                                 decision_counter - 1)
             for i in range(S):
                 if pos[i] >= chunk_len:
                     chunks[i] = fresh[i]
@@ -1263,9 +1222,6 @@ def run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
         ep_ret += rewards
         ep_suc |= np.asarray([o[4] for o in outs])
         done = terms | truncs
-        if diag is not None:
-            diag.on_step(stacked_getter(), obs, acts, next_obs, terms,
-                         truncs, None, offline_steps + global_step + 1)
         if done.any():
             idxs = [i for i in range(S) if done[i]]
             for i in idxs:
@@ -1286,10 +1242,6 @@ def run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
                         float(ep_bonus_changed[i]
                               / max(ep_decisions[i], 1)), 4),
                     **extra_cols)
-                if diag is not None:
-                    diag.on_episode_end(i, global_step + 1,
-                                        float(ep_ret[i]),
-                                        bool(ep_suc[i]))
                 p = f'seed{int(seeds[i])}/episode'
                 wlog({f'{p}/return': float(ep_ret[i]),
                       f'{p}/success_ever': float(ep_suc[i]),
@@ -1313,8 +1265,6 @@ def run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
         obs = next_obs
 
         global_step += 1
-        if diag is not None and global_step % jdg_probe_every == 0:
-            diag.on_probe(stacked_getter(), offline_steps + global_step)
         if global_step >= int(general.start_training):
             train_updates(global_step, phase_key=50_000_000,
                           log_step=offline_steps + global_step)
