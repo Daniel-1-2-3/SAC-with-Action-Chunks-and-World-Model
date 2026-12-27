@@ -14,21 +14,30 @@ import numpy as np
 from jax_engine.checks.stuck_test import CUBE0, CUBE_DIM
 
 
-def main(env_name, folder):
+def in_place(obs, goals):
+    return sum((np.linalg.norm(
+        obs[:, CUBE0 + CUBE_DIM * i:CUBE0 + CUBE_DIM * i + 3] / 10.0
+        + np.array([0.425, 0.0, 0.0]) - g, axis=1) <= 0.04).astype(int)
+        for i, g in enumerate(goals))
+
+
+def task_goals(env_name):
     import ogbench
     env = ogbench.make_env_and_datasets(env_name, env_only=True)
     env.reset()
     goals = np.asarray(env.unwrapped.cur_task_info['goal_xyzs'])
     env.close()
+    return goals
+
+
+def main(env_name, folder):
+    goals = task_goals(env_name)
     N = len(goals)
     steps, eps = np.zeros(N + 1), np.zeros(N + 1)
     for f in sorted(pathlib.Path(folder).glob('*[0-9].npz')):
         with np.load(f) as d:
             obs, end = d['observations'], d['terminals'].astype(bool)
-        k = sum((np.linalg.norm(
-            obs[:, CUBE0 + CUBE_DIM * i:CUBE0 + CUBE_DIM * i + 3] / 10.0
-            + np.array([0.425, 0.0, 0.0]) - g, axis=1) <= 0.04).astype(int)
-            for i, g in enumerate(goals))
+        k = in_place(obs, goals)
         steps += np.bincount(k, minlength=N + 1)
         start = np.r_[0, np.flatnonzero(end)[:-1] + 1]
         eps += np.bincount(np.maximum.reduceat(k, start), minlength=N + 1)
