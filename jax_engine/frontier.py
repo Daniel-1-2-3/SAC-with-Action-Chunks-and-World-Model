@@ -69,10 +69,12 @@ def make_fns(qc_cfg, discount):
         nxt = candidates(qc, fr['flow'], s2,
                          jax.random.normal(key, (2, B, N_TARGET, D)), qc_cfg)
         boot = values(fr['target'], s2, nxt).max(1)
-        solved = w['mask'][:, -1, 0] < 0.5
+        # solved on any step of the chunk; what the window holds after that
+        # step belongs to the next episode and is not used
+        solved = (w['valid'][..., 0] * (1.0 - w['mask'][..., 0])).max(1) > 0.5
         target = jax.lax.stop_gradient(jnp.clip(jnp.where(
             solved, top, r + discount * boot), 0.0, top))
-        ok = w['valid'][:, -1, 0]
+        ok = jnp.maximum(w['valid'][:, -1, 0], solved)
 
         def loss_fn(p):
             e = jn.critic_apply(p, obs, chunk).squeeze(-1)
@@ -154,7 +156,6 @@ class Frontier:
         """ Index the dataset file now in the buffer by progress level. """
         lv = self._level(np.asarray(self.replay.shared['reward']).ravel())
         self.off_counts = np.bincount(lv, minlength=self.K)
-        lv = lv[:self.replay.offline_size - self.L + 1]
         self.off_rows = [np.flatnonzero(lv == k).astype(np.int32)
                          for k in range(self.K)]
 
@@ -163,11 +164,17 @@ class Frontier:
                          for i in range(self.S)])
 
     def _draw(self, rng, pools, sizes, m):
+        """ Window starts. A level is drawn, then a row t with it, and the
+            window ends on t, so the chunk is one that got there. A solve
+            ends its episode, so there t may be any step of the window. """
         p = np.sqrt(np.asarray(sizes, np.float64))
         k = rng.choice(self.K, size=m, p=p / p.sum())
         u = rng.random(m)
-        return np.array([pools[a][int(b * sizes[a])]
-                         for a, b in zip(k, u)], np.int32)
+        t = np.array([pools[a][int(b * sizes[a])] for a, b in zip(k, u)],
+                     np.int32)
+        back = np.where(k == self.K - 1, rng.integers(0, self.L, size=m),
+                        self.L - 1)
+        return np.maximum(t - back, 0).astype(np.int32)
 
     def windows(self):
         rp, m = self.replay, self.batch
@@ -176,11 +183,13 @@ class Frontier:
                                    [len(x) for x in self.off_rows], m - on)
                         for i in range(self.S)])
         if on == 0:
-            return rp.gather_windows(off)
+            return rp.gather_windows(
+                np.minimum(off, rp.offline_size - self.L))
         rows = np.stack([self._draw(self.rngs[i], self.rows[i], self.n[i],
                                     on) for i in range(self.S)])
         return rp.gather_windows_mixed(
-            off, np.minimum(rows, rp.n_added - self.L))
+            np.minimum(off, rp.offline_size - self.L),
+            np.minimum(rows, rp.n_added - self.L))
 
     # --------------------------------------------------------- learning
 

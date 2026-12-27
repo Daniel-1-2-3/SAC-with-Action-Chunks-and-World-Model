@@ -30,6 +30,13 @@
                         the world model disagrees on most (no critic)
     The push repeats every 150 steps until a new best is reached.
 
+    EXPLORER=1, with a --arm=frontier checkpoint (engine_latest.ckpt works
+    while it trains), plays these, and splits the result by the cubes in
+    place when the robot got stuck:
+        normal          SQC keeps control
+        random_wide     when stuck, one random chunk of the explorer's 32
+        explorer        when stuck, the explorer's own pick
+
     w is the explore run's own calibrated weight, so one checkpoint in the list
     must be an explore run branched from the same offline phase.
 
@@ -43,6 +50,7 @@ import csv
 import pathlib
 import sys
 import time
+import zlib
 
 from jax_engine.checks.bonus_cost import free_gb
 
@@ -51,7 +59,9 @@ OFFLINE = os.environ.get('OFFLINE')
 BURST = os.environ.get('BURST') == '1'
 PUSH = {'lift': 10, 'burst_random': 50, 'burst_novel': 50}   # steps
 CYCLE = 150
-VARIANTS = (('normal', 'lift', 'burst_random', 'burst_novel') if BURST else
+EXPLORER = os.environ.get('EXPLORER') == '1'
+VARIANTS = (('normal', 'random_wide', 'explorer') if EXPLORER else
+            ('normal', 'lift', 'burst_random', 'burst_novel') if BURST else
             ('normal', 'offline_random', 'offline_flow') if OFFLINE else
             ('normal', 'flow_random', 'flow', 'novel', 'flow_novel',
              'protect'))
@@ -91,13 +101,14 @@ def make_score_fn(qc_cfg, wm_cfg, n):
     import jax
     import jax.numpy as jnp
 
+    from jax_engine import frontier as jfr
     from jax_engine import nets as jn
     from jax_engine import select as js
     from jax_engine import wm as jwm
     L, A = qc_cfg['chunk_len'], qc_cfg['action_dim']
     bins = jnp.linspace(wm_cfg['vmin'], wm_cfg['vmax'], wm_cfg['num_bins'])
 
-    def one(qc, wm, off_flow, state, key):
+    def one(qc, wm, off_flow, explorer, state, key):
         actor, _, qa = js.score_candidates(
             qc, state, jax.random.normal(key, (n, L * A)), qc_cfg['q_agg'])
         flow, _, qf = js.score_candidates_bc(
@@ -115,6 +126,10 @@ def make_score_fn(qc_cfg, wm_cfg, n):
         for k in range(L - 1):
             z = jn.next_all(wm, z, acts[:, k]).mean(0)
         r = jn.from_two_hot(jn.reward_logits(wm, z, acts[:, -1]), bins)
+        if EXPLORER:
+            # the explorer's score in the slot of the disagreement
+            return (cands, jnp.concatenate([qa, qf, qo]), jfr.values(
+                explorer, state[None], cands[None])[0], r.squeeze(-1))
         return (cands, jnp.concatenate([qa, qf, qo]),
                 jwm.path_disagreement(wm, z0, acts), r.squeeze(-1))
 
@@ -129,6 +144,11 @@ def choose(variant, stuck, q, d, r_pred, r_now, w, n):
         return int(np.argmax(q[:n]))
     if variant == 'flow_random':
         return n
+    if variant in ('random_wide', 'explorer'):
+        pool = np.r_[:n, 2 * n:3 * n]
+        return int(pool[np.argmax(d[pool])] if variant == 'explorer'
+                   else pool[np.random.default_rng(
+                       zlib.crc32(q.tobytes())).integers(2 * n)])
     if variant == 'burst_novel':
         return 2 * n + int(np.argmax(d[2 * n:]))
     if variant in ('offline_random', 'burst_random'):
@@ -162,6 +182,10 @@ def main(env_name, episodes, out_csv, paths):
     assert not any(x['arm'] in jrun.QC_ARMS for _, x in loaded), 'SQC only'
     w = next((x['calibration']['w'] for _, x in loaded
               if 'calibration' in x), None)
+    if EXPLORER:
+        assert all('frontier' in st for st, _ in loaded), \
+            'EXPLORER needs --arm=frontier checkpoints'
+        w = [0.0] * len(seeds)
     assert w is not None, 'one checkpoint must be an explore run'
     S = len(seeds)
     off = None
@@ -212,7 +236,10 @@ def play(name, st, off, variants, seeds, episodes, goals, w, config, L, n, rows,
     A = envs.action_dim
     qc_cfg, wm_cfg = jrun.cfgs_from_config(config, A)
     score = make_score_fn(qc_cfg, wm_cfg, n)
-    if off is None:
+    explorer = None
+    if EXPLORER:
+        off, explorer = st['frontier']['flow'], st['frontier']['critic']
+    elif off is None:
         off = st['qc']['actor_bc_flow']
     for ep in range(episodes):
         obs = envs.reset(seeds=[900_000_000 + 100_000 * int(s) + ep
@@ -229,7 +256,9 @@ def play(name, st, off, variants, seeds, episodes, goals, w, config, L, n, rows,
                      real_drop=0, sd_actor=0.0, sd_flow=0.0, sd_off=0.0,
                      sd_actor_moving=0.0, sd_off_moving=0.0, flow_better=0,
                      stuck_picks=0, path_stuck=0.0, path_moving=0.0,
-                     steps=0, pushed=0) for _ in range(R)]
+                     steps=0, pushed=0,
+                     **{f'{a}_at_{c}': 0 for a in ('stuck', 'freed')
+                        for c in range(N)}) for _ in range(R)]
         up = np.zeros((R, N), bool)
         was_stuck = np.zeros(R, bool)
         k = 0
@@ -244,7 +273,7 @@ def play(name, st, off, variants, seeds, episodes, goals, w, config, L, n, rows,
                 if not alive[v * S:(v + 1) * S].any():
                     continue
                 c, q, d, r = map(np.asarray, score(
-                    st['qc'], st['wm'], off,
+                    st['qc'], st['wm'], off, explorer,
                     jnp.asarray(obs[v * S:(v + 1) * S]), keys))
                 for j in range(S):
                     i = v * S + j
@@ -254,6 +283,7 @@ def play(name, st, off, variants, seeds, episodes, goals, w, config, L, n, rows,
                     x = stat[i]
                     if stuck:
                         x['stuck_spells'] += not was_stuck[i]
+                        x[f'stuck_at_{best[i]}'] += not was_stuck[i]
                         x['stuck_picks'] += 1
                         x['sd_actor'] += c[j, :n].std(0).mean()
                         x['sd_flow'] += c[j, n:2 * n].std(0).mean()
@@ -301,6 +331,8 @@ def play(name, st, off, variants, seeds, episodes, goals, w, config, L, n, rows,
                     x['stuck_steps'] += since[i] >= STUCK
                     if placed > best[i]:
                         x['freed'] += bool(was_stuck[i])
+                        if was_stuck[i]:
+                            x[f'freed_at_{best[i]}'] += 1
                         best[i], since[i], was_stuck[i] = placed, 0, False
                     else:
                         since[i] += 1
@@ -382,6 +414,15 @@ def report(name, rows, reasons, N, seeds):
               f'{tot(rs, "lost") / len(rs):6.2f}   '
               + '  '.join(f'{np.mean([r["most_in_place"] for r in rs if r["seed"] == s]):.2f}'
                           for s in seeds))
+    if EXPLORER:
+        print('\nnew cube placed after getting stuck, by the most cubes in '
+              'place until then')
+        for v in VARIANTS:
+            rs = [r for r in rows if r['variant'] == v]
+            print(f'{v:14s} ' + '   '.join(
+                f'{c}: {100 * tot(rs, f"freed_at_{c}") / k:3.0f}% of {k:<4.0f}'
+                if (k := tot(rs, f'stuck_at_{c}')) else f'{c}:    - of 0   '
+                for c in range(N)))
 
 
 if __name__ == '__main__':

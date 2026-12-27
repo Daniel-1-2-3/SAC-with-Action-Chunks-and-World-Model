@@ -36,6 +36,8 @@
 #            making progress (jax_engine/frontier.py), from
 #            <task>/offline_sqc; compare with <task>/sqc and <task>/explore.
 #            Needs only <task>/offline_sqc/engine_offline.ckpt
+#            Written to <task>/frontier2; <task>/frontier is the first
+#            version, whose explorer skipped most solves it had seen.
 #
 # Offline eval every 100k x 50 episodes; online eval every 50k x 50.
 # wandb project exploration, run names cube_<task>_<method>.
@@ -128,7 +130,7 @@ branch() {
     qc_explore_far) ARM=qc_explore; MARGS="--wm_explore.novelty_horizon_steps=200" ;;
     sqc)        ARM=control;    NAME=offline_sqc ;;
     explore)    ARM=explore_v1; NAME=offline_sqc ;;
-    frontier)   ARM=frontier;   NAME=offline_sqc ;;
+    frontier2)  ARM=frontier;   NAME=offline_sqc ;;
     *)          usage ;;
     esac
     OFFCKPT=$OUT/$TASK$SFX/$NAME/engine_offline.ckpt
@@ -183,7 +185,7 @@ lookahead)
     ;;
 frontier)
     TASK=$2; env_for $TASK > /dev/null
-    branch $TASK frontier || { echo "failed: see $OUT/$TASK$SFX/frontier.log"; exit 1; }
+    branch $TASK frontier2 || { echo "failed: see $OUT/$TASK$SFX/frontier2.log"; exit 1; }
     ANALYZE_TASKS=$TASK$SFX $PY analyze_cube.py $OUT > $OUT/$TASK$SFX/analysis_frontier.txt 2>&1
     echo "all done: $OUT/$TASK$SFX/analysis_frontier.txt"
     ;;
