@@ -32,6 +32,11 @@
 #            then sqc and explore from there. Needs only
 #            <task>/offline_sqc/engine_offline.ckpt
 #
+#   frontier   SQC plus an explorer that takes over collection when SQC stops
+#            making progress (jax_engine/frontier.py), from
+#            <task>/offline_sqc; compare with <task>/sqc and <task>/explore.
+#            Needs only <task>/offline_sqc/engine_offline.ckpt
+#
 # Offline eval every 100k x 50 episodes; online eval every 50k x 50.
 # wandb project exploration, run names cube_<task>_<method>.
 # Output under /workspace/cube/<task>/.
@@ -67,7 +72,7 @@ QUAD_URL=https://rail.eecs.berkeley.edu/datasets/ogbench/cube-quadruple-play-100
 SFX=${ALPHA:+_a$ALPHA}
 AARG=${ALPHA:+--chunk.alpha=$ALPHA}
 
-usage() { echo "usage: $0 data <t4|q> | offline <task> | branch <task> <qc|qc_explore> | all <task> | resume <task> [wandb_run_id] | sqc <task> | fresh <task> | sqc_resume <task> [wandb_run_id]   (task: t2 t4 q2 q3 q4)"; exit 1; }
+usage() { echo "usage: $0 data <t4|q> | offline <task> | branch <task> <qc|qc_explore> | all <task> | resume <task> [wandb_run_id] | sqc <task> | fresh <task> | frontier <task> | sqc_resume <task> [wandb_run_id]   (task: t2 t4 q2 q3 q4)"; exit 1; }
 
 env_for() {
     case "$1" in
@@ -123,6 +128,7 @@ branch() {
     qc_explore_far) ARM=qc_explore; MARGS="--wm_explore.novelty_horizon_steps=200" ;;
     sqc)        ARM=control;    NAME=offline_sqc ;;
     explore)    ARM=explore_v1; NAME=offline_sqc ;;
+    frontier)   ARM=frontier;   NAME=offline_sqc ;;
     *)          usage ;;
     esac
     OFFCKPT=$OUT/$TASK$SFX/$NAME/engine_offline.ckpt
@@ -174,6 +180,12 @@ lookahead)
     wait
     ANALYZE_TASKS=$TASK$SFX $PY analyze_cube.py $OUT > $OUT/$TASK$SFX/analysis.txt 2>&1
     echo "all done: $OUT/$TASK$SFX/analysis.txt"
+    ;;
+frontier)
+    TASK=$2; env_for $TASK > /dev/null
+    branch $TASK frontier || { echo "failed: see $OUT/$TASK$SFX/frontier.log"; exit 1; }
+    ANALYZE_TASKS=$TASK$SFX $PY analyze_cube.py $OUT > $OUT/$TASK$SFX/analysis_frontier.txt 2>&1
+    echo "all done: $OUT/$TASK$SFX/analysis_frontier.txt"
     ;;
 fresh)
     TASK=$2; ENV=$(env_for $TASK); BASE=sqc

@@ -110,6 +110,14 @@ defaults:
     novelty_horizon_steps: 0
     # Offline updates that critic gets before the first online step.
     novelty_pretrain_steps: 50000
+    # --arm=frontier only (jax_engine/frontier.py): steps without new
+    # progress before the explorer takes over, how far ahead its critic
+    # looks, its offline updates before the first online step, and the
+    # share of stuck spells left to SQC as the comparison.
+    frontier_stuck_steps: 200
+    frontier_horizon_steps: 500
+    frontier_pretrain_steps: 100000
+    frontier_holdout: 0.2
     bandit_window: 40
     bandit_c: 1.0
 

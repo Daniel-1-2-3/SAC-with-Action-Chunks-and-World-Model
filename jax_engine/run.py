@@ -35,6 +35,7 @@ import numpy as np
 
 from jax_engine import engine as je
 from jax_engine import nets as jn
+from jax_engine import frontier as jfr
 from jax_engine import novelty as jnov
 from jax_engine import replay as jr
 from jax_engine import select as js
@@ -399,7 +400,8 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
         offline PHASE continues instead, from update n_updates+1 to
         num_offline_steps -- same step indices, same keys, same generator
         draws as an uninterrupted run (the crash-recovery mode). """
-    assert arm_name in ('control', 'explore_v1') + QC_ARMS, arm_name
+    assert arm_name in ('control', 'explore_v1', 'frontier') + QC_ARMS, \
+        arm_name
     general = config.general
     out_dir = pathlib.Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -523,6 +525,10 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
     # keeps its exact old shape.
     ep_fields = EPISODE_CSV_FIELDS + (['mean_cand_disagreement']
                                       if beta > 0.0 else [])
+    if arm_name == 'frontier':
+        ep_fields = EPISODE_CSV_FIELDS + [
+            'spells_explorer', 'freed_explorer', 'spells_sqc', 'freed_sqc',
+            'most_progress']
     ep_csvs = [SeedCSV(out_dir / f'seed{s}' / 'episodes.csv',
                        ep_fields,
                        {'arm': arm_name, 'seed': int(s)}) for s in seeds]
@@ -550,6 +556,7 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
                    'engine': 'jax'}, f, indent=2)
     start_time = time.time()
     n_updates = 0
+    frontier = None
 
     metrics_files = [out_dir / f'seed{s}' / 'metrics.jsonl' for s in seeds]
     for p in metrics_files:
@@ -757,7 +764,7 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
             training step `step` uses, (step // interval) mod num files
             (official QC main.py:167-176). No-op in single-file mode. """
         if not shards:
-            return
+            return False
         k = (int(step) // shard_interval) % len(shards)
         if k != cur_shard[0]:
             replay.replace_offline(jr.prepare_offline(
@@ -765,6 +772,8 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
             cur_shard[0] = k
             print(f'step {step}: offline data -> '
                   f'{os.path.basename(shards[k])}', flush=True)
+            return True
+        return False
 
     def train_updates(step_index, phase_key, log_step=None):
         """ One loop step's gradient work: wm every train_every, one QC.
@@ -820,6 +829,18 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
                     vals = np.asarray(nparts[k])
                     for i in range(S):
                         row[i][f'novelty/{k}'] = float(vals[i])
+        if frontier is not None and 'frontier' in stacked:
+            stacked, fparts = frontier.update(stacked, jnp.stack(
+                [_folded_key(23, (int(s), step_index)) for s in seeds]))
+            if on:
+                rare = frontier.rare()
+                for i in range(S):
+                    for k, v in fparts.items():
+                        row[i][f'frontier/{k}'] = float(np.asarray(v)[i])
+                    for k in range(frontier.K):
+                        row[i][f'frontier/rarity_{k}'] = float(rare[i, k])
+                    for k, v in frontier.total.items():
+                        row[i][f'frontier/{k}_total'] = int(v[i])
         if on:
             import json as _json
             for k in ('critic_loss', 'actor_loss', 'bc_flow_loss',
@@ -858,6 +879,11 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
             if nov_discount > 0.0 and collecting else None)
         chunks = np.asarray(take).reshape(S, chunk_len, action_dim)
         aux = {k: np.asarray(v) for k, v in aux.items()}
+        if collecting and frontier is not None and frontier.active().any():
+            on = frontier.active()
+            picked, _ = frontier.pick(stacked, states, jnp.stack(
+                [jax.random.fold_in(k, 24) for k in keys]))
+            chunks = np.where(on[:, None, None], picked, chunks)
         aux['idx'] = np.asarray(idx)
         aux['crit_idx'] = np.asarray(crit_idx)
         return (chunks, np.asarray(idx != crit_idx),
@@ -1033,7 +1059,8 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
     # phases are identical at beta 0), so their checkpoints interchange;
     # the qc arm trains different objectives on the same net shapes, so a
     # cross-load would silently 'work'. Refuse it loudly instead.
-    ARM_GROUPS = {'control': 'fql', 'explore_v1': 'fql', 'qc': 'qc',
+    ARM_GROUPS = {'control': 'fql', 'explore_v1': 'fql', 'frontier': 'fql',
+                  'qc': 'qc',
                   'qc_wm': 'qc_wm', 'qc_explore': 'qc_wm'}
 
     assert load_ckpt is not None or not bool(config.chunk.fresh_critic), \
@@ -1122,10 +1149,16 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
         calibrate()
     if nov_discount > 0.0 and int(general.num_online_steps) > 0:
         pretrain_novelty(int(config.wm_explore.novelty_pretrain_steps))
+    if arm_name == 'frontier' and int(general.num_online_steps) > 0:
+        frontier = jfr.Frontier(config, qc_cfg, seeds, replay)
+        stacked = frontier.start(
+            stacked, _folded_key,
+            int(config.wm_explore.frontier_pretrain_steps),
+            use_shard_for_step, offline_steps)
     run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
                qc_step, wm_step, select_fn, bandits, gens, eval_csvs,
                ep_csvs, decide, run_eval, save, train_updates,
-               offline_steps, chunk_len, action_dim, wlog)
+               offline_steps, chunk_len, action_dim, wlog, frontier)
     envs.close()
     if replay.wm_online_windows_checked:
         print(f'wm online windows checked by the bounds assert: '
@@ -1138,7 +1171,7 @@ def run(config, arm_name, seeds, out_dir, load_ckpt=None,
 def run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
                qc_step, wm_step, select_fn, bandits, gens, eval_csvs,
                ep_csvs, decide, run_eval, save, train_updates,
-               offline_steps, chunk_len, action_dim, wlog):
+               offline_steps, chunk_len, action_dim, wlog, frontier=None):
     general = config.general
     S = len(seeds)
     obs = envs.reset(seeds=seeds)
@@ -1219,6 +1252,8 @@ def run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
         truncs = np.asarray([o[3] for o in outs])
         next_obs = np.stack([o[0] for o in outs])
         replay.add_batch(obs, acts, rewards, next_obs, terms, truncs)
+        if frontier is not None:
+            pos[frontier.observe(rewards)] = chunk_len
         ep_ret += rewards
         ep_suc |= np.asarray([o[4] for o in outs])
         done = terms | truncs
@@ -1230,6 +1265,8 @@ def run_online(config, arm_name, seeds, out_dir, envs, replay, stacked,
                 if beta_rt > 0.0:
                     extra_cols['mean_cand_disagreement'] = round(
                         float(ep_d_sum[i] / max(ep_decisions[i], 1)), 9)
+                if frontier is not None:
+                    extra_cols.update(frontier.end_episode(i))
                 ep_csvs[i].append(
                     end_step=global_step + 1,
                     **{'return': round(float(ep_ret[i]), 4)},

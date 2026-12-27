@@ -1,7 +1,7 @@
 """ Analysis for the cube runs (launch_cube.sh): per task, method and seed,
     every eval row, the mean and final eval success; and the paired per-seed
     differences of each exploration version against its own backbone
-    (qc_explore vs qc, explore vs sqc). Everything read from files the runs
+    (qc_explore vs qc, explore and frontier vs sqc). Everything read from files the runs
     wrote.
 
     Usage: python analyze_cube.py [/workspace/cube]
@@ -15,10 +15,11 @@ import sys
 
 TASKS = tuple(os.environ.get('ANALYZE_TASKS', 't4').split(','))
 METHODS = ('qc', 'qc_explore', 'qc_explore_mid', 'qc_explore_far', 'qcfql',
-           'sqc', 'explore')
+           'sqc', 'explore', 'frontier')
 PAIRS = (('qc_explore', 'qc'), ('qc_explore_mid', 'qc'),
          ('qc_explore_far', 'qc'), ('qc_explore_mid', 'qc_explore'),
-         ('qc_explore_far', 'qc_explore'), ('explore', 'sqc'))
+         ('qc_explore_far', 'qc_explore'), ('explore', 'sqc'),
+         ('frontier', 'sqc'), ('frontier', 'explore'))
 SEEDS = (0, 1, 2)
 
 
