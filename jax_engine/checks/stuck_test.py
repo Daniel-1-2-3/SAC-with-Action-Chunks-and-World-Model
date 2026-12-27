@@ -20,6 +20,16 @@
         offline_flow    when stuck, actor's 16 + 16 of the offline flow
                         policy, best by the trained critic
 
+    OFFLINE=<engine_offline.ckpt> BURST=1 plays these: is the robot trapped in
+    a spot it can leave with a short push, after which SQC carries on?
+        normal          as above
+        lift            when stuck, 10 steps straight up, then SQC for 140
+        burst_random    when stuck, 50 steps of the offline flow policy, then
+                        SQC for 100
+        burst_novel     the same 50 steps, but each chunk is the one of 16
+                        the world model disagrees on most (no critic)
+    The push repeats every 150 steps until a new best is reached.
+
     w is the explore run's own calibrated weight, so one checkpoint in the list
     must be an explore run branched from the same offline phase.
 
@@ -38,7 +48,11 @@ from jax_engine.checks.bonus_cost import free_gb
 
 STUCK = 200
 OFFLINE = os.environ.get('OFFLINE')
-VARIANTS = (('normal', 'offline_random', 'offline_flow') if OFFLINE else
+BURST = os.environ.get('BURST') == '1'
+PUSH = {'lift': 10, 'burst_random': 50, 'burst_novel': 50}   # steps
+CYCLE = 150
+VARIANTS = (('normal', 'lift', 'burst_random', 'burst_novel') if BURST else
+            ('normal', 'offline_random', 'offline_flow') if OFFLINE else
             ('normal', 'flow_random', 'flow', 'novel', 'flow_novel',
              'protect'))
 CUBE0, CUBE_DIM = 19, 9          # cube i's xyz: obs[19 + 9i : 22 + 9i]
@@ -108,13 +122,16 @@ def make_score_fn(qc_cfg, wm_cfg, n):
 
 
 def choose(variant, stuck, q, d, r_pred, r_now, w, n):
-    """ The index of the chunk one robot plays. """
+    """ The index of the chunk one robot plays. For the push variants `stuck`
+        means inside a push. """
     import numpy as np
     if not stuck or variant == 'normal':
         return int(np.argmax(q[:n]))
     if variant == 'flow_random':
         return n
-    if variant == 'offline_random':
+    if variant == 'burst_novel':
+        return 2 * n + int(np.argmax(d[2 * n:]))
+    if variant in ('offline_random', 'burst_random'):
         return 2 * n
     if variant == 'offline_flow':
         pool = np.r_[:n, 2 * n:3 * n]
@@ -148,6 +165,7 @@ def main(env_name, episodes, out_csv, paths):
     assert w is not None, 'one checkpoint must be an explore run'
     S = len(seeds)
     off = None
+    assert OFFLINE or not BURST, 'BURST needs OFFLINE'
     if OFFLINE:
         off, x = je.load_checkpoint(OFFLINE)
         assert x['seeds'] == seeds and x['replay_n_added'] == 0, \
@@ -211,7 +229,7 @@ def play(name, st, off, variants, seeds, episodes, goals, w, config, L, n, rows,
                      real_drop=0, sd_actor=0.0, sd_flow=0.0, sd_off=0.0,
                      sd_actor_moving=0.0, sd_off_moving=0.0, flow_better=0,
                      stuck_picks=0, path_stuck=0.0, path_moving=0.0,
-                     steps=0) for _ in range(R)]
+                     steps=0, pushed=0) for _ in range(R)]
         up = np.zeros((R, N), bool)
         was_stuck = np.zeros(R, bool)
         k = 0
@@ -246,8 +264,17 @@ def play(name, st, off, variants, seeds, episodes, goals, w, config, L, n, rows,
                         x['sd_actor_moving'] += c[j, :n].std(0).mean()
                         x['sd_off_moving'] += c[j, 2 * n:].std(0).mean()
                     was_stuck[i] = stuck
-                    a = choose(variant, stuck, q[j], d[j], r[j], now[i] - N,
-                               w[j], n)
+                    act_stuck = stuck
+                    if variant in PUSH:
+                        act_stuck = stuck and \
+                            (since[i] - STUCK) % CYCLE < PUSH[variant]
+                        x['pushed'] += L * act_stuck
+                    if variant == 'lift' and act_stuck:
+                        acts[i, :, 2] = 1.0
+                        pred[i] = now[i] - N
+                        continue
+                    a = choose(variant, act_stuck, q[j], d[j], r[j],
+                               now[i] - N, w[j], n)
                     acts[i] = c[j, a].reshape(L, A)
                     pred[i] = r[j, a]
             played = alive.copy()
