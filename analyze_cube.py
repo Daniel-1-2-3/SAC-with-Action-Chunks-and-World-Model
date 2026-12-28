@@ -16,13 +16,13 @@ import sys
 TASKS = tuple(os.environ.get('ANALYZE_TASKS', 't4').split(','))
 METHODS = ('qc', 'qc_explore', 'qc_explore_mid', 'qc_explore_far', 'qcfql',
            'sqc', 'explore', 'frontier',
-           'frontier2')
+           'frontier_rep', 'frontier_random')
 PAIRS = (('qc_explore', 'qc'), ('qc_explore_mid', 'qc'),
          ('qc_explore_far', 'qc'), ('qc_explore_mid', 'qc_explore'),
          ('qc_explore_far', 'qc_explore'), ('explore', 'sqc'),
          ('frontier', 'sqc'), ('frontier', 'explore'),
-         ('frontier2', 'sqc'), ('frontier2', 'frontier'),
-         ('frontier2', 'qc'))
+         ('frontier_rep', 'sqc'), ('frontier_random', 'sqc'),
+         ('frontier_rep', 'frontier_random'), ('frontier', 'qc'))
 SEEDS = (0, 1, 2)
 
 

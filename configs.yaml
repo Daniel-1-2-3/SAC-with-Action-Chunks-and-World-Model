@@ -118,6 +118,8 @@ defaults:
     frontier_horizon_steps: 500
     frontier_pretrain_steps: 100000
     frontier_holdout: 0.2
+    frontier_pick: explorer     # or random, the control
+    frontier_repeat: 0
     bandit_window: 40
     bandit_c: 1.0
 
