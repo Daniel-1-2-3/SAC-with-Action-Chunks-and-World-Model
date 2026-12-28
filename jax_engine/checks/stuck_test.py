@@ -36,6 +36,9 @@
         normal          SQC keeps control
         random_wide     when stuck, one random chunk of the explorer's 32
         explorer        when stuck, the explorer's own pick
+    It also follows the explorer's own score while the robot is stuck. If the
+    score climbs while no cube is placed, its critic overrates the places it
+    drives the robot to.
 
     w is the explore run's own calibrated weight, so one checkpoint in the list
     must be an explore run branched from the same offline phase.
@@ -256,10 +259,12 @@ def play(name, st, off, variants, seeds, episodes, goals, w, config, L, n, rows,
                      real_drop=0, sd_actor=0.0, sd_flow=0.0, sd_off=0.0,
                      sd_actor_moving=0.0, sd_off_moving=0.0, flow_better=0,
                      stuck_picks=0, path_stuck=0.0, path_moving=0.0,
-                     steps=0, pushed=0,
+                     steps=0, pushed=0, own_first=0.0, own_last=0.0,
+                     still_stuck=0, end_path=0.0, end_net=0.0,
                      **{f'{a}_at_{c}': 0 for a in ('stuck', 'freed')
                         for c in range(N)}) for _ in range(R)]
         up = np.zeros((R, N), bool)
+        trail = [[] for _ in range(R)]
         was_stuck = np.zeros(R, bool)
         k = 0
         while alive.any():
@@ -282,6 +287,11 @@ def play(name, st, off, variants, seeds, episodes, goals, w, config, L, n, rows,
                     stuck = since[i] >= STUCK
                     x = stat[i]
                     if stuck:
+                        if EXPLORER:
+                            own = float(np.r_[d[j, :n], d[j, 2 * n:]].max())
+                            if not was_stuck[i]:
+                                x['own_first'] = own
+                            x['own_last'] = own
                         x['stuck_spells'] += not was_stuck[i]
                         x[f'stuck_at_{best[i]}'] += not was_stuck[i]
                         x['stuck_picks'] += 1
@@ -319,6 +329,7 @@ def play(name, st, off, variants, seeds, episodes, goals, w, config, L, n, rows,
                         += np.linalg.norm(o[0][12:15] - obs[i][12:15]) / 10.0
                     x['steps'] += 1
                     obs[i] = o[0]
+                    trail[i].append(obs[i][12:15] / 10.0)
                     xyz = cube_xyz(obs[i], N)
                     placed = int(round(o[1])) + N
                     x['mismatch'] += placed != int(
@@ -349,6 +360,11 @@ def play(name, st, off, variants, seeds, episodes, goals, w, config, L, n, rows,
                 x['wm_drop_right'] += says and real
         for i in range(R):
             variant = variants[i // S]
+            stat[i]['still_stuck'] = int(was_stuck[i])
+            tr = np.array(trail[i][-100:])
+            stat[i]['end_path'] = np.linalg.norm(np.diff(tr, axis=0),
+                                                 axis=1).sum()
+            stat[i]['end_net'] = np.linalg.norm(tr[-1] - tr[0])
             if variant == 'normal' and not stat[i]['solved']:
                 reasons.setdefault(name, []).extend(
                     why_not_placed(cube_xyz(obs[i], N), goals))
@@ -415,6 +431,19 @@ def report(name, rows, reasons, N, seeds):
               + '  '.join(f'{np.mean([r["most_in_place"] for r in rs if r["seed"] == s]):.2f}'
                           for s in seeds))
     if EXPLORER:
+        print('\nepisodes that ended stuck: the explorer critic\'s best score '
+              'when it got stuck and at the end, gripper path and net '
+              'distance over the last 100 steps')
+        for v in VARIANTS:
+            rs = [r for r in rows if r['variant'] == v and r['still_stuck']]
+            if rs:
+                m = {k: tot(rs, k) / len(rs) for k in
+                     ('own_first', 'own_last', 'end_path', 'end_net')}
+                up = np.mean([r['own_last'] > r['own_first'] for r in rs])
+                print(f'{v:14s} {len(rs):4d} episodes   score '
+                      f'{m["own_first"]:6.2f} -> {m["own_last"]:6.2f} (rose in '
+                      f'{100 * up:.0f}%)   path {100 * m["end_path"]:5.1f} cm, '
+                      f'net {100 * m["end_net"]:5.1f} cm')
         print('\nnew cube placed after getting stuck, by the most cubes in '
               'place until then')
         for v in VARIANTS:
