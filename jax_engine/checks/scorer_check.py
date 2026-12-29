@@ -4,7 +4,7 @@
     1. SQC plays until stuck (no new best number of cubes for 200 steps).
        From there all 32 chunks are tried in the simulator, which is rewound,
        to get the true progress of each (perfect_scorer.py's yardstick).
-    2. Three critics are trained on the dataset alone. All learn "how soon
+    2. Four critics are trained on the dataset alone. All learn "how soon
        will one more cube be in place": 1 when the count rises, 0 when it
        drops, else 0.95 x the best candidate's value at the next state.
            real       the dataset as it is
