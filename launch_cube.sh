@@ -38,6 +38,8 @@
 #            Needs only <task>/offline_sqc/engine_offline.ckpt
 #   frontier_cube  the same takeover with the one-cube critic, trained on
 #            the dataset alone and then frozen (quadruple tasks)
+#   frontier_cube_always  the control for WHEN to take over: the same critic
+#            collects all the time instead of only when SQC is stuck
 #   frontier_check  the two runs that test it: frontier_rep (the same method
 #            again, new random numbers) and frontier_random (the same
 #            takeover, random chunks), side by side
@@ -77,7 +79,7 @@ QUAD_URL=https://rail.eecs.berkeley.edu/datasets/ogbench/cube-quadruple-play-100
 SFX=${ALPHA:+_a$ALPHA}
 AARG=${ALPHA:+--chunk.alpha=$ALPHA}
 
-usage() { echo "usage: $0 data <t4|q> | offline <task> | branch <task> <qc|qc_explore> | all <task> | resume <task> [wandb_run_id] | sqc <task> | fresh <task> | frontier <task> | frontier_cube <task> | frontier_check <task> | sqc_resume <task> [wandb_run_id]   (task: t2 t4 q2 q3 q4)"; exit 1; }
+usage() { echo "usage: $0 data <t4|q> | offline <task> | branch <task> <qc|qc_explore> | all <task> | resume <task> [wandb_run_id] | sqc <task> | fresh <task> | frontier <task> | frontier_cube <task> | frontier_cube_always <task> | frontier_check <task> | sqc_resume <task> [wandb_run_id]   (task: t2 t4 q2 q3 q4)"; exit 1; }
 
 env_for() {
     case "$1" in
@@ -137,6 +139,7 @@ branch() {
     frontier_rep) ARM=frontier; NAME=offline_sqc; MARGS="--wm_explore.frontier_repeat=1" ;;
     frontier_random) ARM=frontier; NAME=offline_sqc; MARGS="--wm_explore.frontier_pick=random" ;;
     frontier_cube) ARM=frontier; NAME=offline_sqc; MARGS="--wm_explore.frontier_critic=one_cube --wm_explore.frontier_pretrain_steps=40000" ;;
+    frontier_cube_always) ARM=frontier; NAME=offline_sqc; MARGS="--wm_explore.frontier_critic=one_cube --wm_explore.frontier_pretrain_steps=40000 --wm_explore.frontier_stuck_steps=1 --wm_explore.frontier_holdout=0.0" ;;
     *)          usage ;;
     esac
     OFFCKPT=$OUT/$TASK$SFX/$NAME/engine_offline.ckpt
@@ -195,9 +198,9 @@ frontier)
     ANALYZE_TASKS=$TASK$SFX $PY analyze_cube.py $OUT > $OUT/$TASK$SFX/analysis_frontier.txt 2>&1
     echo "all done: $OUT/$TASK$SFX/analysis_frontier.txt"
     ;;
-frontier_cube)
+frontier_cube|frontier_cube_always)
     TASK=$2; env_for $TASK > /dev/null
-    branch $TASK frontier_cube || { echo "failed: see $OUT/$TASK$SFX/frontier_cube.log"; exit 1; }
+    branch $TASK $1 || { echo "failed: see $OUT/$TASK$SFX/$1.log"; exit 1; }
     ANALYZE_TASKS=$TASK$SFX $PY analyze_cube.py $OUT > $OUT/$TASK$SFX/analysis_frontier.txt 2>&1
     echo "all done: $OUT/$TASK$SFX/analysis_frontier.txt"
     ;;
