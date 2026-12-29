@@ -31,6 +31,15 @@
     at random. frontier_repeat=<n> redraws the explorer's random numbers, for
     a second run from the same checkpoint.
 
+    frontier_critic=one_cube replaces E, for cube tasks: a critic that judges
+    one cube and one spot at a time and does not see the other cubes, so
+    every placement anywhere on the table is an example
+    (checks/scorer_check.py, one_cube_low). Value: how soon will the cube be
+    in the spot, 0.95 per chunk; a chunk is worth its best cube that is not in
+    place yet. Trained once on all dataset files before the first online step,
+    then frozen. Rarity and novelty are not used. It knows which observation
+    entries belong to which cube, and the spots of the task.
+
     E never touches SQC's critic, policies, stored rewards or eval. """
 
 import jax
@@ -61,6 +70,64 @@ def values(critic, obs, cands):
     B, m, D = cands.shape
     return jn.critic_apply(critic, jnp.repeat(obs, m, axis=0),
                            cands.reshape(-1, D)).mean(0).reshape(B, m)
+
+
+def cube_view(obs, i, spot):
+    """ checks/mixing.py one_cube() for one cube index. obs (B, obs). """
+    center = jnp.array([0.425, 0.0, 0.0])
+    c = obs[:, 19 + 9 * i:28 + 9 * i]
+    p = c[:, :3] / 10.0 + center
+    grip = obs[:, 12:15] / 10.0 + center
+    out = jnp.zeros_like(obs).at[:, :19].set(obs[:, :19])
+    out = out.at[:, 19:28].set(c).at[:, 28:31].set((spot - p) * 10.0)
+    return out.at[:, 31:34].set((grip - p) * 10.0)
+
+
+def cube_values(critic, obs, cands, spots):
+    """ (B, m): the best cube that is not in place yet. """
+    v = []
+    for i, spot in enumerate(spots):
+        s = cube_view(obs, i, jnp.asarray(spot, jnp.float32))
+        there = jnp.linalg.norm(s[:, 28:31] / 10.0, axis=1) <= 0.04
+        v.append(jnp.where(there[:, None], -1.0, values(critic, s, cands)))
+    return jnp.stack(v).max(0)
+
+
+def make_cube_fns(qc_cfg, spots):
+    """ The one_cube_low critic of checks/scorer_check.py. """
+    D = qc_cfg['action_dim'] * qc_cfg['chunk_len']
+
+    def update(fr, qc, s, chunk, s2, sign, s2_full, key):
+        B = s.shape[0]
+        c = candidates(qc, fr['flow'], s2_full,
+                       jax.random.normal(key, (2, B, N_TARGET, D)), qc_cfg)
+        m = c.shape[1]
+        q = jn.critic_apply(fr['target'], jnp.repeat(s2, m, axis=0),
+                            c.reshape(-1, D)).reshape(-1, B, m)
+        boot = jnp.clip(q.min(0).max(1), 0.0, 1.0)
+        y = jax.lax.stop_gradient(jnp.where(
+            sign > 0, 1.0, jnp.where(sign < 0, 0.0, 0.95 * boot)))
+
+        def loss_fn(p):
+            e = jn.critic_apply(p, s, chunk).squeeze(-1)
+            return ((sign < 1.5) * (e - y[None]) ** 2).mean(), e.mean()
+        (loss, e_mean), g = jax.value_and_grad(loss_fn, has_aux=True)(
+            fr['critic'])
+        critic, opt = optim.adam_step(fr['critic'], g, fr['opt'],
+                                      qc_cfg['lr'])
+        tau = qc_cfg['critic_target_tau']
+        return {**fr, 'critic': critic, 'opt': opt,
+                'target': jax.tree.map(lambda t, p: (1.0 - tau) * t + tau * p,
+                                       fr['target'], critic)}, {
+            'loss': loss, 'value_mean': e_mean}
+
+    def pick(fr, qc, state, key):
+        c = candidates(qc, fr['flow'], state[None],
+                       jax.random.normal(key, (2, 1, N_ACT, D)), qc_cfg)
+        i = jnp.argmax(cube_values(fr['critic'], state[None], c, spots)[0])
+        return c[0, i], i
+
+    return jax.jit(jax.vmap(update)), jax.jit(jax.vmap(pick))
 
 
 def make_fns(qc_cfg, discount, random_pick=False):
@@ -138,6 +205,16 @@ class Frontier:
         assert e.frontier_pick in ('explorer', 'random'), e.frontier_pick
         self._update, self._pick = make_fns(qc_cfg, self.discount,
                                             e.frontier_pick == 'random')
+        assert e.frontier_critic in ('level', 'one_cube'), e.frontier_critic
+        self.one_cube = e.frontier_critic == 'one_cube'
+        if self.one_cube:
+            from jax_engine.checks.data_coverage import task_goals
+            assert e.frontier_pick == 'explorer'
+            assert config.general.dataset_dir, 'one_cube needs dataset_dir'
+            self.folder = config.general.dataset_dir
+            self.spots = task_goals(config.general.env_name)
+            assert self.K == len(self.spots) + 1, (self.K, len(self.spots))
+            self._update, self._pick = make_cube_fns(qc_cfg, self.spots)
         rep = 1_000_003 * int(e.frontier_repeat)
         self.rngs = [np.random.default_rng(4_000_000_007 + rep + int(s))
                      for s in seeds]
@@ -217,6 +294,8 @@ class Frontier:
         stacked = {**stacked, 'frontier': fr}
         import time
         t0 = time.time()
+        if self.one_cube:
+            return self._start_one_cube(stacked, key_fn, steps)
         for j in range(1, steps + 1):
             if use_file(j):
                 self.use_offline()
@@ -234,7 +313,32 @@ class Frontier:
               f'{self.rare()[0].round(3).tolist()}', flush=True)
         return stacked
 
+    def _start_one_cube(self, stacked, key_fn, steps):
+        import time
+
+        from jax_engine.checks import scorer_check as sc
+        t0 = time.time()
+        obs, act, start, end = sc.read_data(self.folder)
+        data = (obs, act, start, None, end)
+        print(f'one-cube critic: {len(obs)} dataset steps', flush=True)
+        fr = stacked['frontier']
+        for j in range(1, steps + 1):
+            b = [sc.make_batch_one(r, data, self.spots, self.batch)
+                 for r in self.rngs]
+            fr, p = self._update(
+                fr, stacked['qc'], *[jnp.asarray(np.stack([x[k] for x in b]))
+                                     for k in (0, 1, 2, 3, 5)],
+                jnp.stack([key_fn(22, (int(s), j)) for s in self.seeds]))
+            if j % max(steps // 10, 1) == 0:
+                print(f'one-cube critic {j}/{steps}  ' + '  '.join(
+                    f'{k} {np.asarray(v).round(4).tolist()}'
+                    for k, v in p.items()) + f'  {time.time() - t0:.0f}s',
+                    flush=True)
+        return {**stacked, 'frontier': fr}
+
     def update(self, stacked, keys):
+        if self.one_cube:       # frozen once training goes online
+            return stacked, {}
         fr, parts = self._update(
             stacked['frontier'], stacked['qc'], stacked['wm'],
             self.windows(), jnp.asarray(self.rare()), self.r_min, keys)
