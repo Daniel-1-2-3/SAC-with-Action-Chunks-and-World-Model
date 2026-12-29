@@ -26,8 +26,15 @@
 
     Usage: python -m jax_engine.checks.scorer_check ENV DATASET_DIR OUT_DIR
            CKPT [EPISODES] [TRAIN_STEPS]      (needs --arm=frontier's CKPT)
-    A second run with the same OUT_DIR reuses the stuck moments, and with
-    TRAIN_STEPS 0 the trained critics too. """
+    A second run with the same OUT_DIR reuses the stuck moments. With
+    TRAIN_STEPS 0 it only plays whole episodes (EPISODES per seed) with the
+    critics trained before:
+        sqc              SQC alone, as in the training runs' evals
+        <critic> stuck   SQC, the critic takes over whenever it is stuck
+        <critic> always  the critic picks among all 32 from the first step
+        <critic> flow    the same among the 16 chunks of the flow policy
+                         saved before online training: no online data at all
+    """
 
 import os
 
@@ -352,6 +359,64 @@ def main(env_name, folder, out, ckpt, episodes=12, steps=40_000):
     print(f'{len(stuck["starts"])} stuck moments, {len(stuck["picks"])} '
           f'decisions with the truth, {time.time() - t0:.0f}s', flush=True)
 
+    if steps == 0:
+        new = jax.tree.map(jnp.asarray, pickle.load(open(
+            out / 'critics.pkl', 'rb')))
+        ones = [v for v in VARIANTS if v.startswith('one_cube')]
+        players = [('sqc', '')] + [(v, h) for v in ones
+                                   for h in ('stuck', 'always', 'flow')]
+        eps = [dict(by=p, seed=s, e=e) for p in players for s in range(S)
+               for e in range(episodes)]
+        for x, (o, st0, _) in zip(eps, pool.map(reset, [
+                300_000_000 + 100_000 * x['seed'] + x['e'] for x in eps],
+                chunksize=4)):
+            n = int(in_place(o, goals).sum())
+            x.update(obs=o, state=st0, best=n, since=0, ret=0, done=False)
+        t0 = time.time()
+        for k in range(LIMIT // 5):
+            live = [x for x in eps if not x['done']]
+            if not live:
+                break
+            o = np.stack([x['obs'] for x in live])
+            seed = np.array([x['seed'] for x in live])
+            c = cand(o, seed, 200_000 + k)
+            pick = scorer('sqc')(o, seed, c)[:, :N_ACT].argmax(1)
+            for v, how in players[1:]:
+                i = np.array([j for j, x in enumerate(live)
+                              if x['by'] == (v, how) and
+                              (how != 'stuck' or x['since'] >= STUCK)], int)
+                if len(i):
+                    q = scorer(v)(o[i], seed[i], c[i])
+                    if how == 'flow':
+                        q[:, :N_ACT] = -np.inf
+                    pick[i] = q.argmax(1)
+            for x, (o1, s1, n) in zip(live, pool.map(step, [
+                    (x['state'], c[j, pick[j]]) for j, x in enumerate(live)],
+                    chunksize=4)):
+                x['obs'], x['state'] = o1, s1
+                x['done'] = n[-1] == N
+                for a in n:
+                    x['ret'] += a - N
+                    x['since'] += 1
+                    if a > x['best']:
+                        x['best'], x['since'] = a, 0
+            if k % 40 == 39:
+                print(f'  step {5 * k + 5}, {time.time() - t0:.0f}s',
+                      flush=True)
+        pool.close()
+        print(f'\nwhole episodes, {episodes} per seed')
+        for p in players:
+            x = [y for y in eps if y['by'] == p]
+            per = '/'.join(f'{100 * np.mean([y["done"] for y in x if y["seed"] == s]):.0f}'
+                           for s in range(S))
+            most = np.bincount([y['best'] for y in x], minlength=N + 1)
+            print(f'   {" ".join(p):21s} solved '
+                  f'{100 * np.mean([y["done"] for y in x]):3.0f}%  per seed '
+                  f'{per:12s} return {np.mean([y["ret"] for y in x]):6.0f}  '
+                  f'most cubes in place 0..{N}: {most.tolist()}')
+        print('WHOLE EPISODES DONE')
+        return
+
     # 2. critics ----------------------------------------------------------
     data = read_data(folder)
     data = data[:3] + (near_rows(data[0], data[2], goals), data[3])
@@ -426,9 +491,6 @@ def main(env_name, folder, out, ckpt, episodes=12, steps=40_000):
                 line += f' | {name} {100 * k:.1f} (agree {r:+.2f})'
             print(line, flush=True)
 
-    if steps == 0:
-        new = jax.tree.map(jnp.asarray, pickle.load(open(
-            out / 'critics.pkl', 'rb')))
     t0 = time.time()
     for j in range(1, steps + 1):
         b = [batch_for(rngs[i], data, goals, VARIANTS[i // S], BATCH)
