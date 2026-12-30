@@ -1,165 +1,39 @@
-# One config for every arm. train_jax.py reads `defaults`, then dotted
-# CLI overrides such as --chunk.select_n=16 or --general.run_name=foo.
-#
-# The QC-FQL block (`chunk`) and the latent-model block (`tdmpc`) are SHARED
-# by every arm by construction -- there is one copy, so no arm can drift
-# from another. An arm's own knobs live in its own block and are
-# the ONLY thing that differs between it and its comparison partner.
+# Settings of every method. A setting is changed on the command line by its
+# path, for example --qc.alpha=100 or --general.run_name=foo.
 
 defaults:
 
-  seed: 0
-
   general:
-    env_name: cube-triple-play-singletask-v0
+    env_name: cube-quadruple-play-singletask-task4-v0
     run_name: ''
-    out_dir: runs/seed-task-testing/default
-    wandb_project: seed-task-testing
-    wandb_mode: online          # 'disabled' skips wandb entirely
-    # Folder holding recollected offline datasets (the noise test). ''
-    # keeps the normal OGBench download cache (a null default would make
-    # the flag parser reject any string given on the command line). A
-    # folder must hold the same file names the cache would
-    # ({dataset}.npz and {dataset}-val.npz).
-    dataset_path: ''
-    # Directory of equal-size OGBench dataset files (the 100M-size sets:
-    # 100 files of 1M transitions). '' = single-file mode above. The
-    # official QC protocol: files sorted by name (-val files excluded),
-    # the first num_datasets used (0 = all), the offline region swapped
-    # to the next file every dataset_replace_interval offline steps
-    # (training step i uses file (i // interval) mod num_datasets); the
-    # online phase keeps the file in use at the end of the offline phase.
+    out_dir: runs/default
+    wandb_project: exploration
+    wandb_mode: online          # 'disabled' switches wandb off
+    # A folder of dataset files of equal size, used in turn (common/data.py).
+    # '' = OGBench's own single file.
     dataset_dir: ''
-    num_datasets: 0
+    num_datasets: 0             # 0 = all files of the folder
     dataset_replace_interval: 1000
-    # QC main.py protocol: offline gradient updates on the static dataset,
-    # then online interaction. Every number in the QC paper uses this.
-    num_offline_steps: 250000
+    num_offline_steps: 1000000
     num_online_steps: 1000000
-    start_training: 5000        # main.py `if i >= FLAGS.start_training`
+    start_training: 5000        # online steps before the first update
     log_every: 100
-    save_every: 10000
-    eval_every: 10000
-    eval_episodes: 20
-    # The online phase already saves every save_every steps; this adds
-    # periodic saves to the OFFLINE phase (the noise test trains offline
-    # only). 0 keeps today's behaviour: no periodic offline saves.
-    offline_save_every: 0
-    # Upload every saved checkpoint to wandb as a new version of one
-    # artifact per run. Needs wandb enabled; False is today's behaviour.
-    upload_checkpoints: False
+    save_every: 100000
+    eval_every: 50000
+    eval_episodes: 50
 
-  # The world-model exploration bonus (explore_v1 and qc_explore arms).
-  wm_explore:
+  # The exploration bonus (common/bonus.py), used with --bonus=on.
+  bonus:
     beta: 1.0
-    # How candidate novelty enters the score:
-    #   disagreement  (default) ensemble disagreement (the Disagreement /
-    #                 Plan2Explore signal), added to the candidate's critic
-    #                 score at selection, never to the reward:
-    #                 bonus_i = w * d_i with d_i the raw path disagreement
-    #                 and w = beta * sigma_Q0 / d0 a fixed per-seed weight
-    #                 calibrated ONCE at online start on offline states.
-    #                 No d_ref, no '-1', no cap, no sigma_Q in the score.
-    #   ref_ratio     the previous formula
-    #                 (beta * g * sigma_Q * clamp(d/d_ref - 1, 0, nu_cap)),
-    #                 kept for reproducing old runs: kill1m_explore_v1 ran
-    #                 it via the 6930ce9 defaults, and t3_explore_v1 /
-    #                 kill1m_new_explore_v1 via the 10c7f1f defaults.
-    novelty_mode: disagreement
-    # nu_cap applies to ref_ratio only; under 'disagreement' a non-default
-    # value raises.
-    nu_cap: 1.0
-    # dynamics heads for the ensemble (constructor override; the shared
-    # tdmpc.num_dyn stays 1 for every other arm). >= 2 required for
-    # novelty=model.
-    num_dyn: 4
-    # Share of each WORLD-MODEL window batch drawn from this seed's own
-    # online data (start row uniform over the written online rows; the
-    # rest of the batch stays uniform over the whole buffer). ICM-style:
-    # the heads train on what the agent visits, so disagreement -- and the
-    # novelty bonus -- fades there. 0.0 = the OLD behaviour (all-uniform).
-    # Applies to BOTH arms' world models; JAX engine only (the torch
-    # engines refuse a nonzero value, so they now need the old-method
-    # flags). QC critic/actor sampling is untouched.
-    #
-    # THE FIXED METHOD (defaults since this commit): wm_online_frac 0.5,
-    # wm_online_min_rows 10000, controller always. The old method stays
-    # selectable by flag for reproducing old runs: the kill1m_* runs under
-    # /workspace/explore_1m (kill1m_control, kill1m_explore_v1) ran
-    # controller bandit / wm_online_frac 0.0 / wm_online_min_rows 0 --
-    # the defaults through commit ff84349.
-    wm_online_frac: 0.5
-    # The online share above only switches on once the seed's online buffer
-    # holds at least this many rows; before that the WM batch is the plain
-    # uniform draw. 0 = switch on as soon as one full window exists. JAX
-    # engine only (inert at wm_online_frac 0).
-    # (Old default 10000, commit 10c7f1f: its only purpose was shielding
-    # ref_ratio's d_ref from the first few hundred memorised online rows;
-    # 'disagreement' does not use d_ref. Old runs pass it explicitly.)
-    wm_online_min_rows: 0
-    # bandit  per-episode beta in {0, beta}, sliding-window UCB on real
-    #         returns (both engines)
-    # always  bonus gate = 1 for every collection episode, no bandit; eval
-    #         stays bonus-off (JAX engine only; the torch engines refuse it)
-    # gate    learning-progress gate (torch engines only, kept for
-    #         reproducibility; the JAX engine refuses it)
-    controller: always
-    # How far ahead the bonus looks, in env steps (--arm=qc_explore only).
-    # 0 = the chunk's own 5 steps. Above that, a learned critic adds the
-    # novelty that follows the chunk (jax_engine/novelty.py).
-    novelty_horizon_steps: 0
-    # Offline updates that critic gets before the first online step.
-    novelty_pretrain_steps: 50000
-    # --arm=frontier only (jax_engine/frontier.py): steps without new
-    # progress before the explorer takes over, how far ahead its critic
-    # looks, its offline updates before the first online step, and the
-    # share of stuck spells left to SQC as the comparison.
-    frontier_stuck_steps: 200
-    frontier_horizon_steps: 500
-    frontier_pretrain_steps: 100000
-    frontier_holdout: 0.2
-    frontier_pick: explorer     # or random, the control
-    # level: cubes in place, rarity and novelty. one_cube: one cube and one
-    # spot at a time, trained on the dataset, then frozen (cube tasks only)
-    frontier_critic: level
-    frontier_repeat: 0
-    bandit_window: 40
-    bandit_c: 1.0
 
-  # ---------------------------------------------------------------------
-  # QC-FQL, ported from github.com/ColinQiyangLi/qc (agents/acfql.py,
-  # actor_type=distill-ddpg). Shared by EVERY arm.
-  #
-  # VALUES TAKEN FROM THE REFERENCE, don't re-litigate:
-  #   hidden_dim 512 / num_layers 4   actor_hidden_dims = value_hidden_dims
-  #   ensemble 2                      num_qs for FQL-based agents
-  #   q_agg mean                      never min, for any agent in the repo
-  #   alpha 300                       Table 4, cube-double (100 for triple
-  #                                   and quadruple, 10000 for robomimic)
-  #   flow_steps 10, lr 3e-4, tau 0.005, batch_size 256, utd_ratio 1
-  #   chunk_len 5                     the paper's default
-  #
-  # No gradient clipping and no (1 + alpha) divisor in the actor loss. Rewards
-  # are fed through RAW, as QC does with its {-n..0} rewards; a reward shift
-  # would turn "one cube placed" into a sustained +1/step on multi-cube tasks.
-  # ---------------------------------------------------------------------
-  chunk:
+  # Official QC (github.com/ColinQiyangLi/qc). The policy settings of all three
+  # methods, and the critic settings of QC and SQC.
+  qc:
     chunk_len: 5
-    # Candidate chunks per decision, drawn from the distilled one-step actor
-    # and picked by the critic (--arm=control / explore_v1). QC's own best-of-N
-    # analysis bounds the KL from the sampling policy by
-    # log N - (N-1)/N; the paper used N=32 on cube-*. 1 = plain QC-FQL.
-    select_n: 16
+    qc_num_samples: 32          # QC: chunks drawn from the flow
+    select_n: 16                # SQC: chunks drawn from the one-step actor
     batch_size: 256
-    # main.py FLAGS.buffer_size. Capacity at runtime is
-    # max(., dataset_size + 1), the reference's exact rule -- so on cube-
-    # triple (3M-transition dataset) the online steps wrap the ring and
-    # overwrite the oldest offline transitions, exactly as theirs does.
-    replay_capacity: 2000000
-    # Start indices are uniform over the whole buffer, QC's plain sampling.
-    # (A balanced online_frac option existed until 2026-12-14; with the
-    # capacity rule above and the 3M cube-triple dataset the online region
-    # was always empty, so it only ever did this same uniform draw.)
+    replay_capacity: 2000000    # at least the dataset + 1
     gamma: 0.99
     lr: 3e-4
     hidden_dim: 512
@@ -167,51 +41,36 @@ defaults:
     critic_target_tau: 0.005
     ensemble: 2
     q_agg: mean
-    alpha: 300.0
+    alpha: 300.0                # SQC: how close the actor stays to the flow
     flow_steps: 10
-    # --arm=qc (official QC, actor_type 'best-of-n') only: N, the number of
-    # BC-flow samples ranked by the online critic, for acting and for the
-    # TD target's next action alike. 32 = the official default
-    # (qc repo agents/acfql.py:339, config.actor_num_samples). The other
-    # arms never read this key; the qc arm never reads select_n or alpha.
-    qc_num_samples: 32
-    # Critic-Free Pretraining's fresh critic (arXiv 2608.10473, Algorithm 2).
-    # Only with --load=<finished offline checkpoint> --resume-offline: the
-    # critic, its target and its Adam state go back to their initial values,
-    # then the usual offline updates run on to num_offline_steps (the paper's
-    # warm-up). The policy networks and the world model carry on as loaded.
-    fresh_critic: False
-    # Observation slice holding the end-effector xyz, for eval/coherence.
-    # Measured on cube-single and cube-double.
-    eef_slice: [12, 15]
 
-  # ---------------------------------------------------------------------
-  # TD-MPC2 latent model (nicklashansen/tdmpc2, state variant), trained by
-  # every arm except qc. Encoder -> latent, dynamics in latent, reward head and
-  # Q both read the latent. Nothing decodes to observation space.
-  # ---------------------------------------------------------------------
-  tdmpc:
-    # Env steps per model update. No counterpart in QC, so a free choice;
-    # the offline phase costs no env steps, so this is cheap where it counts.
-    train_every: 2
+  # DQC's critic (arXiv 2512.10926, Tables 5, 7 and 8, the cube settings).
+  dqc:
+    critic_chunk: 25            # steps the chunk critic judges at once
+    gamma: 0.999
+    batch_size: 4096
+    hidden_dim: 1024
+    num_layers: 4
+    q_agg: min
+    kappa_b: 0.93               # value: quantile of the critic
+    kappa_d: 0.8                # critic: expectile of the chunk critic
+    # Where a training goal comes from; the rest are random states.
+    p_current_goal: 0.2
+    p_future_goal: 0.5
+
+  # TD-MPC2's latent model (state inputs), trained by every method.
+  world_model:
+    train_every: 2              # one update per this many policy updates
     batch_size: 256
-    # Latent rollout length per update. 5 = chunk_len, so the model is
-    # trained on exactly the depth a single-chunk novelty measure consumes
-    # (TD-MPC2's own default is 3).
-    horizon: 5
-    # step: Q(z, a_t) with the 1-step TD target (TD-MPC2), the only mode here.
-    q_mode: step
+    online_frac: 0.5            # share of online rows per batch when online
+    num_dyn: 4                  # dynamics heads whose disagreement is used
     mlp_dim: 512
     num_q: 5
+    gamma: 0.99
     dropout: 0.01
-    # --- symlog two-hot for BOTH reward and value, matching the Dreamer
-    # config this replaced. Both come out in raw units, comparable to the
-    # QC critic's own Q.
     num_bins: 101
     vmin: -10.0
     vmax: 10.0
-
-    # --- optimization, TD-MPC2 defaults
     lr: 3e-4
     enc_lr_scale: 0.3
     tau: 0.01

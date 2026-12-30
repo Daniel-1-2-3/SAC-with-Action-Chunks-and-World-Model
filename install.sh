@@ -27,4 +27,4 @@ assert mujoco.__version__ == '3.3.1', mujoco.__version__
 print('mujoco', mujoco.__version__, '| cube env OK')
 PY
 echo "JAX venv ready at $VENV"
-# bash install_jax.sh
+# bash install.sh

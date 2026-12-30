@@ -1,22 +1,10 @@
-""" The networks, as pure functions over parameter pytrees.
+""" The networks, as pure functions over parameter dictionaries, so that a
+    whole set of them can carry a leading seed axis.
 
-    Every function mirrors one PyTorch reference (file:line in the
-    docstring); JAX_PORT_REPORT.md part B records the numeric checks.
-    Parameters are plain dicts/lists of jnp arrays so the whole tree can be
-    vmapped over a leading seed axis later with no module machinery.
-
-    Conventions:
-    - Linear weights are stored (in_dim, out_dim) -- the TRANSPOSE of
-      torch's nn.Linear (out, in) -- so application is x @ w + b. The
-      converter (convert.py) does the transpose.
-    - EnsembleMLP weights are stored (E, in, out), exactly torch's layout
-      (its baddbmm is x @ w + b already).
-    - LayerNorm epsilon: 1e-6 in the QC networks (flax, the official QC
-      code), 1e-5 in the TD-MPC2 networks (torch).
-    - GELU in the QC networks is the tanh approximation (flax's default).
-    - Dropout is OFF unless an explicit mask is given: the equivalence
-      harness replays torch's masks, training passes keys.
-"""
+    The policy and critic networks follow official QC (flax defaults: GELU in
+    its tanh approximation, LayerNorm eps 1e-6). The world model follows
+    TD-MPC2 (Mish, LayerNorm eps 1e-5). Dropout is off unless a mask is
+    given. """
 
 import math
 
@@ -43,7 +31,7 @@ def layer_norm(x, g, b):
 
 
 def simnorm(x, dim=8):
-    """ tdmpc/model.py:105-120 SimNorm: softmax over groups of `dim`. """
+    """ SimNorm: softmax over groups of `dim`. """
     shape = x.shape
     x = x.reshape(*shape[:-1], -1, dim)
     x = jax.nn.softmax(x, axis=-1)
@@ -55,7 +43,7 @@ def linear(p, x):
 
 
 # --------------------------------------------------------------------------
-# symlog two-hot machinery (tdmpc/model.py:37-75)
+# symlog two-hot values (TD-MPC2)
 # --------------------------------------------------------------------------
 
 def symlog(x):
@@ -67,9 +55,7 @@ def symexp(x):
 
 
 def two_hot(x, vmin, vmax, num_bins):
-    """ tdmpc/model.py:45-60, including the (bin_idx + 1) % num_bins wrap
-        at the top edge (where the offset is 0, so the wrap contributes
-        nothing). x: (..., 1) -> (..., num_bins). """
+    """ x (..., 1) -> weights over the two nearest bins (..., num_bins). """
     bin_size = (vmax - vmin) / (num_bins - 1)
     x = jnp.clip(symlog(x), vmin, vmax).squeeze(-1)
     frac = (x - vmin) / bin_size
@@ -92,14 +78,12 @@ def soft_ce(logits, target, vmin, vmax, num_bins):
 
 
 def gaussian_logprob(eps, log_std):
-    """ tdmpc/model.py:78-81. """
     residual = (-0.5 * eps**2 - log_std).sum(-1, keepdims=True)
     return residual - 0.5 * eps.shape[-1] * math.log(2 * math.pi)
 
 
 def squash(mu, pi, log_pi):
-    """ tdmpc/model.py:84-89: tanh squash + log-density correction,
-        including the relu(1 - pi^2) + 1e-6 guard. """
+    """ tanh squash + log-density correction. """
     mu = jnp.tanh(mu)
     pi = jnp.tanh(pi)
     log_pi = log_pi - jnp.log(jax.nn.relu(1 - pi**2) + 1e-6).sum(
@@ -108,15 +92,10 @@ def squash(mu, pi, log_pi):
 
 
 # --------------------------------------------------------------------------
-# QC-FQL networks (sac_chunked/sac_chunk_agent.py:20-74)
+# policy and critic networks (official QC)
 # --------------------------------------------------------------------------
-# build_mlp (:30-43): per hidden layer Dense -> GELU -> LayerNorm(optional),
-# output a plain Dense. Params: {'lin': [linear...], 'ln': [ln...] or []}.
-
-# The official repo's networks (qc utils/networks.py MLP) run flax
-# defaults: nn.gelu is the TANH APPROXIMATION (jax.nn.gelu default
-# approximate=True) and nn.LayerNorm's eps is 1e-6. Every QC / QC-FQL /
-# SQC forward pass uses them; the TD-MPC2 nets below keep torch's.
+# Per hidden layer Dense -> GELU -> LayerNorm (critics only), then a plain
+# Dense. Params: {'lin': [linear...], 'ln': [ln...] or []}.
 
 FLAX_LN_EPS = 1e-6
 
@@ -126,12 +105,9 @@ def gelu_flax(x):
 
 
 def layer_norm_flax(x, g, b):
-    """ flax nn.LayerNorm defaults, mirrored operation for operation
-        (flax/linen/normalization.py _compute_stats/_normalize):
-        use_fast_variance's var = max(0, E[x^2] - E[x]^2), eps 1e-6, and
-        the scale multiplied into rsqrt BEFORE the elementwise product.
-        Each differs from the torch layer_norm above at float32 rounding,
-        which is exactly what the official-QC equivalence proof bars. """
+    """ flax nn.LayerNorm, operation for operation (its fast variance and
+        its order of products), so results match official QC's to rounding.
+        """
     mu = x.mean(-1, keepdims=True)
     mu2 = (x * x).mean(-1, keepdims=True)
     var = jnp.maximum(0.0, mu2 - mu * mu)
@@ -164,7 +140,7 @@ def critic_apply(p, feat, chunk):
 
 
 def qc_init_linear(key, in_dim, out_dim, dtype=jnp.float32):
-    """ _reference_init (:20-28): Xavier/Glorot-uniform weight, zero bias,
+    """ Xavier/Glorot-uniform weight, zero bias,
         on EVERY Dense layer, output layers included. """
     limit = math.sqrt(6.0 / (in_dim + out_dim))
     w = jax.random.uniform(key, (in_dim, out_dim), dtype, -limit, limit)
@@ -186,13 +162,10 @@ def qc_mlp_init(key, in_dim, hidden_dim, num_layers, out_dim, layer_norm):
 
 
 # --------------------------------------------------------------------------
-# TD-MPC2 networks (tdmpc/model.py:96-365)
+# world-model networks (TD-MPC2)
 # --------------------------------------------------------------------------
-# mlp (:140-152): num_layers NormedLinear blocks (Linear -> LayerNorm ->
-# Mish), then a plain Linear, or a NormedLinear whose activation is the
-# out_act (the encoder's and dynamics' SimNorm). Dropout sits on the FIRST
-# hidden layer only, between Linear and LayerNorm, and is off here (the
-# only dropout in the model is the Q ensemble's, handled in ensemble_apply).
+# num_layers blocks (Linear -> LayerNorm -> Mish), then a plain Linear, or a
+# block whose activation is SimNorm (encoder and dynamics).
 # Params: {'blocks': [{'w','b','g','lb'}...], 'out': {'w','b'} or
 # {'w','b','g','lb'}}; out_act is static.
 
@@ -215,16 +188,13 @@ def tdmpc_mlp_apply(p, x, out_act=None, simnorm_dim=8):
 
 def ensemble_apply(p, x, out_act=None, simnorm_dim=8, idx=None,
                    dropout_mask=None):
-    """ EnsembleMLP.forward (tdmpc/model.py:195-215). x: (B, in) shared, or
-        (E, B, in). Weights (E, in, out), biases/ln (E, 1, out). idx picks a
-        subset of members (a fixed-length array -- shapes stay static).
-        dropout_mask, if given, multiplies the FIRST layer's pre-norm
-        activations (the only dropout site, model.py:205-206); training
-        passes a mask of 0/(1/keep) values, eval passes None. """
+    """ x: (B, in) shared, or (E, B, in). Weights (E, in, out), biases/ln
+        (E, 1, out). idx picks a subset of members. dropout_mask multiplies
+        the first layer's activations. """
     weights, biases = p['weights'], p['biases']
     ln_w, ln_b = p['ln_w'], p['ln_b']
     # A LayerNorm follows every hidden layer, plus the output layer iff it
-    # has an out_act (torch's `normed` flags, model.py:185-189) -- so the
+    # has an out_act -- so the
     # output is normed exactly when there are as many LayerNorms as layers.
     out_normed = len(ln_w) == len(weights)
     if idx is not None:
@@ -254,10 +224,7 @@ def ensemble_apply(p, x, out_act=None, simnorm_dim=8, idx=None,
 
 
 def tdmpc_init_linear(key, in_dim, out_dim, dtype=jnp.float32):
-    """ weight_init (tdmpc/model.py:96-102): torch trunc_normal_(std=0.02)
-        with its default ABSOLUTE bounds [-2, 2] -- at std 0.02 that is
-        +/-100 sigma, i.e. effectively an untruncated normal -- and zero
-        bias. jax truncated_normal takes bounds in sigma units. """
+    """ Normal(0, 0.02) weights, zero bias. """
     w = 0.02 * jax.random.truncated_normal(
         key, -100.0, 100.0, (in_dim, out_dim), dtype)
     return {'w': w, 'b': jnp.zeros((out_dim,), dtype)}
@@ -282,9 +249,7 @@ def tdmpc_mlp_init(key, in_dim, hidden_dim, out_dim, num_layers,
 
 def ensemble_init(key, num, in_dim, hidden_dim, out_dim, num_layers,
                   out_normed=False):
-    """ EnsembleMLP.__init__ (tdmpc/model.py:167-190): trunc-normal 0.02
-        per member, zero biases, LayerNorm 1/0; a LayerNorm follows every
-        hidden layer, and the output layer iff out_act is set. """
+    """ A stack of num MLPs. """
     dims = [in_dim] + [hidden_dim] * num_layers + [out_dim]
     weights, biases, ln_w, ln_b = [], [], [], []
     keys = jax.random.split(key, len(dims) - 1)
@@ -300,10 +265,10 @@ def ensemble_init(key, num, in_dim, hidden_dim, out_dim, num_layers,
 
 
 # --------------------------------------------------------------------------
-# TD-MPC2 heads (tdmpc/model.py:294-365)
+# world-model heads
 # --------------------------------------------------------------------------
 
-LOG_STD_MIN, LOG_STD_MAX = -10.0, 2.0  # model.py:250
+LOG_STD_MIN, LOG_STD_MAX = -10.0, 2.0
 
 
 def encode(p, obs, simnorm_dim=8):
@@ -312,7 +277,7 @@ def encode(p, obs, simnorm_dim=8):
 
 
 def next_all(p, z, action, simnorm_dim=8):
-    """ model.py:297-299: every dynamics head, (num_dyn, B, latent). """
+    """ Every dynamics head, (num_dyn, B, latent). """
     return ensemble_apply(p['dynamics'], jnp.concatenate([z, action], -1),
                           out_act='simnorm', simnorm_dim=simnorm_dim)
 
@@ -322,9 +287,8 @@ def reward_logits(p, z, action):
 
 
 def pi(p, z, eps, action_dim):
-    """ model.py:315-335. eps is the standard-normal draw (explicit, so the
-        harness can replay torch's). Returns (mu, action, log_prob,
-        scaled_entropy). """
+    """ The policy prior; eps is its normal draw. Returns (mu, action,
+        log_prob, scaled_entropy). """
     out = tdmpc_mlp_apply(p['pi_net'], z)
     mu, log_std = jnp.split(out, 2, axis=-1)
     log_std = LOG_STD_MIN + 0.5 * (LOG_STD_MAX - LOG_STD_MIN) * (
@@ -337,8 +301,7 @@ def pi(p, z, eps, action_dim):
 
 
 def q_logits(p, z, action, target=False, idx=None, dropout_mask=None):
-    """ model.py:337-344. (num_q or len(idx), B, num_bins). The target
-        heads never see dropout (model.py:284-290 train() override). """
+    """ (num_q or len(idx), B, num_bins). """
     heads = p['Qs_target'] if target else p['Qs']
     x = jnp.concatenate([z, action], axis=-1)
     return ensemble_apply(heads, x, idx=idx,
@@ -352,8 +315,7 @@ def q_values(p, z, action, target=False, idx=None, dropout_mask=None):
 
 def q_subset(p, z, action, idx2, reduce='min', target=False,
              dropout_mask=None):
-    """ model.py:350-365 with the two random heads passed EXPLICITLY as
-        idx2 (the caller draws them; 'mean' ignores idx2 and uses all). """
+    """ Value from the two heads idx2, or from all (reduce mean). """
     if reduce == 'mean':
         return q_values(p, z, action, target,
                         dropout_mask=dropout_mask).mean(0)
@@ -365,9 +327,8 @@ def tdmpc_nets_init(key, obs_dim, action_dim, latent_dim=512, mlp_dim=512,
                     enc_dim=256, enc_layers=2, simnorm_dim=8, num_q=5,
                     num_bins=101, vmin=-10.0, vmax=10.0, num_dyn=1,
                     q_action_dim=None):
-    """ TDMPC2Nets.__init__ (tdmpc/model.py:230-282): trunc-normal init
-        everywhere, then the reward head's and every Q head's OUTPUT layer
-        zeroed; the target Q heads are a copy made AFTER the zeroing. """
+    """ All world-model networks. Reward and value heads start at zero; the
+        target heads start as a copy. """
     if q_action_dim is None:
         q_action_dim = action_dim
     k_enc, k_dyn, k_rew, k_pi, k_q = jax.random.split(key, 5)

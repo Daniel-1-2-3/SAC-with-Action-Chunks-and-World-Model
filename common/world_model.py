@@ -1,44 +1,22 @@
-""" The TD-MPC2 world-model update, ported from tdmpc/agent.py
-    (q_mode 'step', the shared config; 'chunk' mode is not used by the kill
-    test and is not ported -- asserted below).
+""" The world model: TD-MPC2's latent model (state inputs), with several
+    dynamics heads. Every method trains it the same way next to the policy and
+    critic, on its own losses, and it never changes them. It has one use: the
+    exploration bonus (bonus.py) reads how much the dynamics heads disagree
+    about where a candidate chunk leads (path_disagreement).
 
-    References: RunningScale :20-44, _td_target :272-283, update :285-356,
-    reduce_disagreement :383-391 (novelty 'mean' only -- the model object
-    always uses its default, see arms/wm_explore.py:57-68), path_disagreement
-    :393-422 (rollout_chunks=1, the default the arm never overrides),
-    update_novelty_reference :424-450 (ref_mode 'rollout'), _losses :452-492,
-    _pi_loss :533-540, _update_pi :567-606, _soft_update_target :622-625,
-    optimizer construction :110-126 (encoder at lr*enc_lr_scale, prior with
-    its OWN Adam at eps 1e-5, one global grad clip over the main group).
-
-    One difference in FORM, none in math: torch's update_novelty_reference
-    gathers the windows that stay inside one episode with .nonzero() (a host
-    sync); here the same mean is computed as a mask-weighted mean over all
-    rows (path_disagreement is row-wise, so the kept rows' mean is
-    identical), and the EMA is a carried device scalar.
-
-    Stochastic inputs are explicit in `noise`:
-        td_eps     (B*H, A)     the TD target's prior draw     (:281)
-        td_idx     (2,)         its two random target heads    (:363)
-        q_masks    (H, num_q, B, mlp_dim)  Q-head dropout masks, one per
-                                rollout step's value term (model.py:205-206;
-                                scaled 0/(1/keep) values, ones at eval)
-        pi_eps     (B*(H+1), A) the prior-update draw          (:537)
-        pi_idx     (2,)         its two random Q heads         (:539)
-        pi_mask    (2, B*(H+1), mlp_dim)   dropout mask for that Q call
-"""
+    Random inputs come in as explicit arrays (make_noise). """
 
 import jax
 import jax.numpy as jnp
 
-from jax_engine import nets as jn
-from jax_engine import optim
+from common import nets as jn
+from common import optim
 
 sg = jax.lax.stop_gradient
 
 
 def running_scale_update(value, x, tau):
-    """ RunningScale.update (:33-41): EMA of the clamped 5th-95th percentile
+    """ EMA of the clamped 5th-95th percentile
         span; non-finite spans leave the value unchanged. """
     x = sg(x).flatten().astype(jnp.float32)
     lo = jnp.quantile(x, 0.05)
@@ -50,7 +28,7 @@ def running_scale_update(value, x, tau):
 
 def td_target(params, next_obs, reward, mask, gamma, td_eps, td_idx,
               action_dim):
-    """ _td_target (:272-283): reward + gamma * mask * min over two random
+    """ reward + gamma * mask * min over two random
         TARGET heads at a sampled prior action, whole (B, H) batch in one
         pass. Returns ((B, H, 1) targets, (B, H, latent) next latents). """
     B, H = reward.shape[:2]
@@ -63,7 +41,7 @@ def td_target(params, next_obs, reward, mask, gamma, td_eps, td_idx,
 
 def losses(params, obs0, next_z_real, action, reward, valid, td_targets,
            q_masks, cfg):
-    """ _losses (:452-492): consistency + reward + value on one latent
+    """ Consistency + reward + value on one latent
         rollout through the dynamics-ensemble mean, rho-discounted per step,
         each term divided by horizon. Returns (total, parts, zs). """
     horizon = action.shape[1]
@@ -102,8 +80,7 @@ def losses(params, obs0, next_z_real, action, reward, valid, td_targets,
 
 
 def path_disagreement(params, z, actions):
-    """ path_disagreement (:393-422) for novelty 'mean', novelty_at 'path',
-        rollout_chunks 1: roll the actions through the ensemble mean, reduce
+    """ Roll the actions through the ensemble mean, reduce
         each step's per-dim head variance by mean(-1), then mean over steps.
         Returns (B,). Row-wise: row i depends only on z[i], actions[i]. """
     steps = []
@@ -115,27 +92,9 @@ def path_disagreement(params, z, actions):
     return jnp.stack(steps, 0).mean(0).squeeze(-1)
 
 
-def update_novelty_reference(params, ema, zs, action, valid, chunk_len):
-    """ update_novelty_reference (:424-450), ref_mode 'rollout': the same
-        path measure over the first chunk_len REAL actions of every window
-        that stays inside one episode; EMA 0.99/0.01, first real value
-        replaces the 1e-8 init. Mask-weighted mean replaces torch's
-        .nonzero() gather (identical value, no host sync). """
-    T = min(chunk_len, action.shape[1])
-    keep = (valid[:, :T, 0].min(axis=1) > 0.5).astype(jnp.float32)
-    n_keep = keep.sum()
-    d_all = path_disagreement(params, sg(zs[:, 0]), action[:, :T])
-    d = (d_all * keep).sum() / jnp.maximum(n_keep, 1.0)
-    new = jnp.where(ema > 1e-8, 0.99 * ema + 0.01 * d, d)
-    return jnp.where(n_keep > 0, new, ema)
-
-
 def pi_loss_and_scale(params, zs, valid_z, scale, pi_eps, pi_idx, pi_mask,
                       cfg, action_dim):
-    """ _pi_loss (:533-540) + the scale/rho/masking of _update_pi
-        (:594-600). Gradients reach pi_net only: the Q parameters are
-        stop_gradiented (torch freezes requires_grad, :583-593) and zs are
-        already detached by the caller. Returns (pi_loss, new_scale, parts).
+    """ The policy prior's loss. Gradients reach pi_net only. Returns (pi_loss, new_scale, parts).
     """
     B, T = zs.shape[:2]
     flat = zs.reshape(B * T, -1)
@@ -157,15 +116,11 @@ def pi_loss_and_scale(params, zs, valid_z, scale, pi_eps, pi_idx, pi_mask,
 MAIN_TRAINABLE = ('encoder', 'dynamics', 'reward', 'Qs')
 
 
-def wm_update(params, opt, scale, novelty_ema, batch, noise, cfg,
-              track_novelty=False):
-    """ TDMPC2Model.update (:285-356) for q_mode 'step', one pure function:
-        TD target -> joint losses -> (novelty EMA) -> clip + main Adam
-        (encoder at lr*enc_lr_scale) -> prior update (own Adam, eps 1e-5)
-        -> target soft-update. batch: obs/next_obs/action (B,H,...),
-        reward/mask/valid (B,H,1). opt: {'main', 'pi'} adam states.
-        Returns (params, opt, scale, novelty_ema, metrics). """
-    assert cfg['q_mode'] == 'step', 'only the step q_mode is ported'
+def update(params, opt, scale, batch, noise, cfg):
+    """ One step: TD target -> joint losses -> clip and Adam (encoder at
+        lr * enc_lr_scale) -> prior update (its own Adam) -> target update.
+        batch: obs/next_obs/action (B,H,...), reward/mask/valid (B,H,1).
+        Returns (params, opt, scale, metrics). """
     action_dim = batch['action'].shape[-1]
     td_targets, next_z_real = td_target(
         params, batch['next_obs'], batch['reward'], batch['mask'],
@@ -189,16 +144,9 @@ def wm_update(params, opt, scale, novelty_ema, batch, noise, cfg,
     parts['loss_total'] = total
     parts['td_target_mean'] = td_targets.mean()
 
-    new_ema = novelty_ema
-    if track_novelty:
-        new_ema = update_novelty_reference(params, novelty_ema, zs,
-                                           batch['action'], batch['valid'],
-                                           cfg['chunk_len'])
-
     grads, grad_norm = optim.clip_by_global_norm(grads, cfg['grad_clip_norm'])
     parts['grad_norm'] = grad_norm
-    # Two torch param groups (encoder lr*enc_lr_scale, rest lr) over ONE
-    # Adam: per-parameter, so two adam_step calls with different lrs match.
+    # The encoder learns at lr * enc_lr_scale.
     enc_new, opt_enc = optim.adam_step(
         trainable['encoder'], grads['encoder'], opt['main_enc'],
         cfg['lr'] * cfg['enc_lr_scale'])
@@ -208,7 +156,7 @@ def wm_update(params, opt, scale, novelty_ema, batch, noise, cfg,
                                          cfg['lr'])
     new_params = {**params, 'encoder': enc_new, **rest_new}
 
-    # update_pi on detached latents (:333-335): valid_z prepends a column of
+    # Prior update on detached latents: valid_z prepends a column of
     # ones (latent 0 is always inside the episode).
     zs = sg(zs)
     valid_z = jnp.concatenate([jnp.ones_like(batch['valid'][:, :1]),
@@ -231,11 +179,47 @@ def wm_update(params, opt, scale, novelty_ema, batch, noise, cfg,
                                      opt['pi'], cfg['lr'], eps=1e-5)
     new_params['pi_net'] = pi_new
 
-    # _soft_update_target (:622-625): tp <- (1-tau) tp + tau p.
+    # tp <- (1-tau) tp + tau p.
     tau = cfg['tau']
     new_params['Qs_target'] = jax.tree.map(
         lambda tp, p: tp * (1 - tau) + p * tau,
         new_params['Qs_target'], new_params['Qs'])
 
     new_opt = {'main_enc': opt_enc, 'main_rest': opt_rest, 'pi': opt_pi}
-    return new_params, new_opt, new_scale, new_ema, parts
+    return new_params, new_opt, new_scale, parts
+
+
+def init(key, obs_dim, action_dim, cfg):
+    """ (params, opt) of one seed. """
+    params = jn.tdmpc_nets_init(
+        key, obs_dim, action_dim, latent_dim=512, mlp_dim=cfg['mlp_dim'],
+        enc_dim=256, enc_layers=2, simnorm_dim=8, num_q=cfg['num_q'],
+        num_bins=cfg['num_bins'], vmin=cfg['vmin'], vmax=cfg['vmax'],
+        num_dyn=cfg['num_dyn'])
+    return params, {
+        'main_enc': optim.adam_init(params['encoder']),
+        'main_rest': optim.adam_init(
+            {k: params[k] for k in ('dynamics', 'reward', 'Qs')}),
+        'pi': optim.adam_init(params['pi_net'])}
+
+
+def make_noise(key, batch_size, action_dim, cfg):
+    """ td_eps (B*H, A), td_idx (2,): the TD target's action draw and its two
+        target heads; q_masks (H, num_q, B, mlp_dim): dropout; pi_eps, pi_idx,
+        pi_mask: the same for the prior's update. """
+    H, p = cfg['chunk_len'], cfg['dropout']
+    num_q, mlp_dim = cfg['num_q'], cfg['mlp_dim']
+    ks = jax.random.split(key, 6)
+    masks = (jax.random.bernoulli(
+        ks[2], 1.0 - p, (H, num_q, batch_size, mlp_dim))
+        .astype(jnp.float32) / (1.0 - p))
+    pi_mask = (jax.random.bernoulli(
+        ks[5], 1.0 - p, (2, batch_size * (H + 1), mlp_dim))
+        .astype(jnp.float32) / (1.0 - p))
+    return {'td_eps': jax.random.normal(ks[0], (batch_size * H, action_dim)),
+            'td_idx': jax.random.permutation(ks[1], num_q)[:2],
+            'q_masks': masks,
+            'pi_eps': jax.random.normal(
+                ks[3], (batch_size * (H + 1), action_dim)),
+            'pi_idx': jax.random.permutation(ks[4], num_q)[:2],
+            'pi_mask': pi_mask}
