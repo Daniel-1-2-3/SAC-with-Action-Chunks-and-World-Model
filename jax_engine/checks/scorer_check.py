@@ -4,7 +4,7 @@
     1. SQC plays until stuck (no new best number of cubes for 200 steps).
        From there all 32 chunks are tried in the simulator, which is rewound,
        to get the true progress of each (perfect_scorer.py's yardstick).
-    2. Four critics are trained on the dataset alone. All learn "how soon
+    2. Critics are trained on the dataset alone. All learn "how soon
        will one more cube be in place": 1 when the count rises, 0 when it
        drops, else 0.95 x the best candidate's value at the next state.
            real       the dataset as it is
@@ -17,6 +17,9 @@
                       table is an example. Its value for a chunk is that of
                       the best cube that is not in place yet.
            one_cube_low   the same, the lower of its two heads in the target
+           learned    one_cube_low without being told anything about cubes:
+                      the parts of the state and their targets are found from
+                      observations and rewards (jax_engine/parts.py)
     3. Every critic ranks the 32 chunks of 1.
     4. Every critic plays on from the same stuck moments, 300 steps, picking
        among the same kind of candidates. THIS is the result that counts.
@@ -26,6 +29,7 @@
 
     Usage: python -m jax_engine.checks.scorer_check ENV DATASET_DIR OUT_DIR
            CKPT [EPISODES] [TRAIN_STEPS]      (needs --arm=frontier's CKPT)
+    VARIANTS=learned (or a comma list) in the environment picks the critics.
     A second run with the same OUT_DIR reuses the stuck moments. With
     TRAIN_STEPS 0 it only plays whole episodes (EPISODES per seed) with the
     critics trained before:
@@ -51,11 +55,13 @@ import time
 
 import numpy as np
 
+from jax_engine import parts
 from jax_engine.checks import mixing
 from jax_engine.checks.perfect_scorer import corr, in_place, to_go
 
 STUCK, LIMIT, PLAY, N_ACT = 200, 1000, 300, 16
-VARIANTS = ('real', 'mix_near', 'one_cube', 'one_cube_low')
+VARIANTS = tuple(os.environ.get(
+    'VARIANTS', 'real,mix_near,one_cube,one_cube_low').split(','))
 BATCH, N_TARGET, DISCOUNT = 256, 8, 0.95
 KEEP = ('_success', '_reset_next_step', '_prev_qpos', '_prev_qvel',
         '_prev_ob_info')
@@ -251,7 +257,14 @@ def make_batch_one(rng, data, goals, m):
             sign, mixing.count(s, goals), s2)
 
 
-def batch_for(rng, data, goals, variant, m):
+def batch_for(rng, data, goals, variant, m, found=None):
+    if variant == 'learned':
+        f, moved = found
+        s, chunk, s2, sign, full = parts.batch(
+            f, rng, data[0], data[1], data[2], data[4], moved, m)
+        # padded to the size of an observation, so all variants share a shape
+        pad = lambda x: np.pad(x, ((0, 0), (0, full.shape[1] - x.shape[1])))
+        return pad(s), chunk, pad(s2), sign, np.zeros(m, int), full
     if variant.startswith('one_cube'):
         return make_batch_one(rng, data, goals, m)
     return make_batch(rng, data[:4], goals, variant, m)
@@ -275,7 +288,13 @@ def main(env_name, folder, out, ckpt, episodes=12, steps=40_000):
     root = pathlib.Path(__file__).resolve().parents[2]
     config = load_config(root, [f'--general.env_name={env_name}'])
     st = je.load_checkpoint(ckpt)[0]
-    assert 'frontier' in st, 'needs a --arm=frontier checkpoint'
+    if 'frontier' not in st:
+        # an SQC run without an explorer: whole episodes only, and "flow" is
+        # its current flow policy
+        assert steps == 0, 'training needs a --arm=frontier checkpoint'
+        st = {**st, 'frontier': {
+            'critic': st['qc']['critic'], 'flow': st['qc']['actor_bc_flow'],
+            'd0': np.ones(jax.tree.leaves(st['qc']['critic'])[0].shape[0])}}
     qc_cfg, _ = jrun.cfgs_from_config(config, 5)
     D = qc_cfg['chunk_len'] * qc_cfg['action_dim']
     assert D == 25
@@ -331,6 +350,16 @@ def main(env_name, folder, out, ckpt, episodes=12, steps=40_000):
                 return by_seed(lambda s, x, y: _sqc(
                     at(st['qc']['critic'], s), x, y), seed, o, c)
             i = None if name == 'explorer' else VARIANTS.index(name)
+            if name == 'learned':
+                f = found[0]
+                look = lambda j: np.pad(v := parts.view(
+                    f, o, np.full(len(o), j), np.tile(f['goal'][j], (
+                        len(o), 1))), ((0, 0), (0, o.shape[1] - v.shape[1])))
+                v = [by_seed(lambda s, x, y: _val(
+                    at(new['critic'], i * S + s), x, y), seed, look(j), c)
+                    for j in range(len(f['idx']))]
+                return np.where(parts.done(f, o).T[:, :, None], -1.0,
+                                v).max(0)
             if name.startswith('one_cube'):
                 v = [by_seed(lambda s, x, y: _val(
                     at(new['critic'], i * S + s), x, y), seed,
@@ -362,7 +391,9 @@ def main(env_name, folder, out, ckpt, episodes=12, steps=40_000):
     if steps == 0:
         new = jax.tree.map(jnp.asarray, pickle.load(open(
             out / 'critics.pkl', 'rb')))
-        ones = [v for v in VARIANTS if v.startswith('one_cube')]
+        ones = [v for v in VARIANTS if v != 'real' and v != 'mix_near']
+        if 'learned' in VARIANTS:
+            found = (pickle.load(open(out / 'parts.pkl', 'rb')), None)
         players = [('sqc', '')] + [(v, h) for v in ones
                                    for h in ('stuck', 'always', 'flow')]
         eps = [dict(by=p, seed=s, e=e) for p in players for s in range(S)
@@ -422,9 +453,26 @@ def main(env_name, folder, out, ckpt, episodes=12, steps=40_000):
     data = data[:3] + (near_rows(data[0], data[2], goals), data[3])
     print(f'2. training on {len(data[0])} steps, '
           f'{len(data[3])} of them with a cube handled near a spot', flush=True)
+    found = None
+    if 'learned' in VARIANTS:
+        # the task's reward: minus the number of cubes not in place
+        reward = np.concatenate([mixing.count(data[0][j:j + 500_000], goals)
+                                 for j in range(0, len(data[0]), 500_000)]
+                                ).astype(np.float32) - N
+        f = parts.find(data[0], reward, data[4], 5)
+        assert parts.view_dim(f) <= data[0].shape[1]
+        found = (f, parts.moves(f, data[0], data[4]))
+        with open(out / 'parts.pkl', 'wb') as h:
+            pickle.dump(f, h)
+        print(f'   learned: {f["reward_steps"]} reward steps -> '
+              f'{len(f["idx"])} parts, first entries '
+              f'{f["idx"][:, 0].tolist()}, kinds {f["kind"].tolist()}, '
+              f'entries that matter {f["use"][0].astype(int).tolist()}, '
+              f'targets {np.round(f["goal"][:, :3] * f["use"][:, :3], 2).tolist()}, '
+              f'reward explained {f["explained"]:.3f}', flush=True)
     rng = np.random.default_rng(1)
     for v in VARIANTS:
-        x = [batch_for(rng, data, goals, v, 2048) for _ in range(40)]
+        x = [batch_for(rng, data, goals, v, 2048, found) for _ in range(40)]
         n = np.concatenate([b[4] for b in x])
         up = np.concatenate([b[3] for b in x]) == 1
         print(f'   {v:9s} of 81920 practice chunks: ' + ', '.join(
@@ -440,7 +488,7 @@ def main(env_name, folder, out, ckpt, episodes=12, steps=40_000):
     onestep = {'actor_onestep_flow': tile(st['qc']['actor_onestep_flow'])}
     flow = tile(fr['flow'])
 
-    low = jnp.array([float(v.endswith('low')) for v in VARIANTS
+    low = jnp.array([float(v.endswith('low') or v == 'learned') for v in VARIANTS
                      for _ in range(S)])
 
     def update(new, qc, flow, low, s, chunk, s2, sign, s2_full, key):
@@ -493,7 +541,7 @@ def main(env_name, folder, out, ckpt, episodes=12, steps=40_000):
 
     t0 = time.time()
     for j in range(1, steps + 1):
-        b = [batch_for(rngs[i], data, goals, VARIANTS[i // S], BATCH)
+        b = [batch_for(rngs[i], data, goals, VARIANTS[i // S], BATCH, found)
              for i in range(V)]
         new, loss, mean = update(
             new, onestep, flow, low,
