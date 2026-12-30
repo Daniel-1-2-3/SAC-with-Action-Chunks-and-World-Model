@@ -58,6 +58,11 @@ defaults:
     p_current_goal: 0.2
     p_future_goal: 0.5
 
+  # The contrastive question of sqc_dqc_contrast.py.
+  contrast:
+    near: 0.98                  # goal steps ahead: geometric, mean 1/(1-near)
+    same_episode: 0.5           # share of wrong goals from the same episode
+
   # TD-MPC2's latent model (state inputs), trained by every method.
   world_model:
     train_every: 2              # one update per this many policy updates

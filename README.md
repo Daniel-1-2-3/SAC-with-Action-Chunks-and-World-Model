@@ -1,12 +1,13 @@
 # World-model exploration for action-chunked RL
 
-Three methods, each in one file, each with the exploration bonus on or off.
+Four methods, each in one file, each with the exploration bonus on or off.
 
 | File | Method |
 |---|---|
 | `qc.py` | Official QC: 32 chunks from a flow that copies the data, the critic picks one |
 | `sqc.py` | SQC: official QC-FQL training, 16 chunks from its one-step actor, the critic picks one |
 | `sqc_dqc.py` | SQC with the goal-conditioned critic of DQC (Decoupled Q-chunking) |
+| `sqc_dqc_contrast.py` | The same, and the critic also learns to tell a goal that was really reached from ones that were not |
 
 The bonus (`--bonus=on`, `common/bonus.py`) adds the disagreement of a world
 model's dynamics heads to the critic's scores, only when choosing what to play

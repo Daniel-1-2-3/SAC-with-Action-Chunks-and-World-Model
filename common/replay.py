@@ -317,3 +317,14 @@ class _Rows:
         off = np.minimum(np.searchsorted(r.offline_ends, slots),
                          len(r.offline_ends) - 1)
         return np.where(on, end_on - t, r.offline_ends[off] - slots) + 1
+
+    def steps_before(self, slots):
+        """ Rows of the same episode before each slot that are still in the
+            buffer. """
+        r = self.r
+        t = np.mod(slots - r.offline_size % r.capacity, r.capacity)
+        first_on = np.append(0, self.ends + 1)[np.searchsorted(self.ends, t)]
+        gone = max(r.offline_size + r.n_added - r.capacity, 0)
+        first_off = np.maximum(np.append(0, r.offline_ends + 1)[
+            np.searchsorted(r.offline_ends, slots)], gone)
+        return np.where(t < r.n_added, t - first_on, slots - first_off)

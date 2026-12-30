@@ -9,7 +9,7 @@
 #   bash launch.sh online sqc q4 on          only one online run (on|off)
 #   bash launch.sh resume sqc q4             continue a crashed offline phase
 #
-# Methods: qc sqc sqc_dqc.   Tasks: t2 t3 t4 (cube-triple), q1..q4
+# Methods: qc sqc sqc_dqc sqc_dqc_contrast.   Tasks: t2 t3 t4 (cube-triple), q1..q4
 # (cube-quadruple with the first 10M steps of its 100M dataset).
 # Environment: SEEDS=3,4,5 (own folder), OFFLINE=/path/engine_offline.ckpt
 # (an older offline model for `online`), ARGS="--qc.alpha=100" (any setting).
@@ -39,7 +39,7 @@ task() {
 # train <method> <task> <run name> <arguments...>
 train() {
     METHOD=$1; TASK=$2; RUN=$3; shift 3
-    case "$METHOD" in qc|sqc|sqc_dqc) ;; *) usage ;; esac
+    case "$METHOD" in qc|sqc|sqc_dqc|sqc_dqc_contrast) ;; *) usage ;; esac
     task "$TASK"
     [ "$SEEDS" = 0,1,2 ] || RUN=${RUN}_seeds${SEEDS//,/}
     DIR=$OUT/$TASK/$METHOD/$RUN

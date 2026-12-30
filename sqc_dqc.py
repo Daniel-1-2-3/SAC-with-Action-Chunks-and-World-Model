@@ -54,14 +54,15 @@ def settings(config, obs_dim, action_dim, goal):
             'p_cur': float(d.p_current_goal), 'p_traj': float(d.p_future_goal)}
 
 
-def init(key, cfg):
+def init(key, cfg, critic_outputs=1):
     k_flow, k_actor, k_c, k_h, k_v = jax.random.split(key, 5)
     O, G, D = cfg['obs_dim'], cfg['goal_dim'], cfg['chunk_dim']
     H = cfg['critic_chunk'] * cfg['action_dim']
     act = lambda k, i: jn.qc_mlp_init(k, i, cfg['hidden_dim'],
                                       cfg['num_layers'], D, layer_norm=False)
     val = lambda k, i: jn.qc_mlp_init(
-        k, i, cfg['critic_hidden'], cfg['critic_layers'], 1, layer_norm=True)
+        k, i, cfg['critic_hidden'], cfg['critic_layers'], critic_outputs,
+        layer_norm=True)
     pair = lambda k, i: {'members': [val(x, i) for x in jax.random.split(
         k, cfg['ensemble'])]}
     params = {'actor_bc_flow': act(k_flow, O + D + 1),
@@ -125,11 +126,11 @@ def bce(logit, target):
 
 def pair_logits(p, obs, goal, chunk):
     return jn.critic_apply(p, jnp.concatenate([obs, goal], -1),
-                           chunk).squeeze(-1)
+                           chunk)[..., 0]
 
 
 def value_logit(p, obs, goal):
-    return jn.qc_mlp_apply(p, jnp.concatenate([obs, goal], -1)).squeeze(-1)
+    return jn.qc_mlp_apply(p, jnp.concatenate([obs, goal], -1))[..., 0]
 
 
 def logit_of(prob):
