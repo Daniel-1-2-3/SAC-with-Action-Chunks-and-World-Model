@@ -9,7 +9,8 @@
         python sqc.py --bonus=off --seeds=0,1,2 [--load=offline.ckpt] [...]
 
     --bonus=on adds the world-model bonus (common/bonus.py) to the critic's
-    scores while collecting online data. Training is identical either way. """
+    scores while collecting online data. --target=imagined extends the critic's
+    target by one imagined chunk (common/chunk_model.py) online. """
 
 import jax
 import jax.numpy as jnp
@@ -84,6 +85,13 @@ def update(params, opt, batch, key, cfg):
     params, opt = adam_and_target(params, opt, grads, GROUPS, cfg['lr'],
                                   cfg['tau'])
     return params, opt, parts
+
+
+def next_chunk(params, obs, key, cfg):
+    """ The policy's chunk at a batch of states, as in the critic's target. """
+    noise = jax.random.normal(key, (obs.shape[0], cfg['chunk_dim']))
+    return jnp.clip(jn.actor_vf_apply(params['actor_onestep_flow'], obs,
+                                      noise), -1.0, 1.0)
 
 
 def propose(params, obs, key, cfg):

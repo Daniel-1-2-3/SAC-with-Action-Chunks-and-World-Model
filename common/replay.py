@@ -234,6 +234,27 @@ class SeedBatchedReplay:
                 'valid': valid, 'step_valid': step_valid(raw['terminals']),
                 'next_obs': raw['next_obs']}
 
+    def extend_with_next(self, batch, starts, gamma):
+        """ --target=real: the batch of gather_chunks(starts), its reward, mask
+            and next state moved on by the chunk that was really played next.
+            Rows whose next chunk is not fully in the buffer and in the same
+            episode stay as they are. """
+        h = self.chunk_len
+        nxt = self.gather_chunks(starts + h, gamma)
+        inside = jnp.asarray(starts + 2 * h <= self.size)[..., None]
+        joined = inside & (nxt['valid'] > 0) & (
+            nxt['obs'] == batch['next_obs']).all(-1, keepdims=True)
+        far = float(gamma) ** h
+        mask = batch['chunk_mask']
+        return {**batch,
+                'chunk_reward': batch['chunk_reward'] + jnp.where(
+                    joined, far * mask * nxt['chunk_reward'], 0.0),
+                'chunk_mask': jnp.where(
+                    joined, far * mask * nxt['chunk_mask'], mask),
+                'next_obs': jnp.where(joined, nxt['next_obs'],
+                                      batch['next_obs'])
+                }, joined
+
     def gather_windows(self, starts):
         return self._gather_windows_jit(self.shared, self.online,
                                         jnp.int32(self.n_added),

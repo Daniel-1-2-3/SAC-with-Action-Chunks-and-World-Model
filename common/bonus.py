@@ -24,6 +24,15 @@ from common import world_model
 
 STATES, GROUP = 4096, 256
 
+# --bonus=...: 'on' is the method, the others are its controls.
+#   shuffled  the same bonuses, dealt out to the wrong chunks
+#   random    a random other chunk, as often as the bonus would change the pick
+#   critics   DF-ExpEnse's score (arXiv 2606.19656, eq. 2) instead: lowest
+#             critic + 0.5 * spread of the critics, over the same chunks and one
+#             from the offline policy. Meant for --qc.ensemble=10.
+MODES = ('off', 'on', 'shuffled', 'random', 'critics')
+NEEDS_WEIGHT = ('on', 'shuffled', 'random')
+
 
 def disagreement(wm_params, obs, cands, chunk_len, action_dim):
     """ One state, its candidate chunks (N, D) -> (N,). """
@@ -32,6 +41,35 @@ def disagreement(wm_params, obs, cands, chunk_len, action_dim):
     return world_model.path_disagreement(
         wm_params, jn.encode(wm_params, o),
         cands.reshape(n, chunk_len, action_dim))
+
+
+def pick(mode, score, d, w, rate, key):
+    """ Which chunk to play, with what is logged about it. rate: how often
+        'random' leaves the critic's choice. """
+    best = jnp.argmax(score)
+    k1, k2 = jax.random.split(key)
+    if mode == 'shuffled':
+        d = jax.random.permutation(k1, d)
+    choice = jnp.argmax(score + w * d)
+    aux = {'bonus': (w * d).mean(), 'disagreement': d.mean()}
+    if mode == 'random':
+        aux['wanted'] = choice != best
+        n = score.shape[0]
+        other = (best + jax.random.randint(k1, (), 1, n)) % n
+        choice = jnp.where(jax.random.uniform(k2) < rate, other, best)
+    return choice, {'changed': choice != best, **aux}
+
+
+def pick_by_critics(critic, obs, cands, score, extra):
+    """ extra: one chunk (1, D) of the offline policy. """
+    c = jnp.concatenate([cands, extra])
+    o = jnp.broadcast_to(obs.reshape(1, -1), (c.shape[0], obs.shape[-1]))
+    qs = jn.critic_apply(critic, o, c).squeeze(-1)
+    spread = qs.std(0)
+    choice = jnp.argmax(qs.min(0) + 0.5 * spread)
+    return c[choice], {'changed': choice != jnp.argmax(score),
+                       'bonus': (0.5 * spread).mean(),
+                       'disagreement': spread.mean()}
 
 
 def calibrate(propose, state, replay, seeds, beta, cfg, make_key):

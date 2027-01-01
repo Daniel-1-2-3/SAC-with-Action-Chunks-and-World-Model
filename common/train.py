@@ -6,6 +6,10 @@
     differ in nothing but those functions and the one line that adds the bonus.
 
         --bonus=on|off      the exploration bonus while collecting online
+                            (its controls: shuffled, random, critics)
+        --target=plain      the critic's target while training online:
+                 imagined   + one imagined chunk (common/chunk_model.py)
+                 real       + the chunk really played next, no model (control)
         --seeds=0,1,2
         --load=X.ckpt       skip the offline phase, start online from X
         --resume=X.ckpt     continue an interrupted offline phase from X
@@ -29,6 +33,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from common import bonus as jb
+from common import chunk_model as cm
 from common import data as jd
 from common import replay as jr
 from common import world_model as wm
@@ -47,7 +52,8 @@ EPISODE_FIELDS = ['method', 'seed', 'end_step', 'return', 'success',
 def make_key(base, values):
     """ A random key from small integers, each folded in on its own. Bases:
         1 policy/critic step, 2 world-model step, 3 online decision, 7 eval
-        decision, 11 bonus calibration. """
+        decision, 11 bonus calibration, 12 imagined chunks, 13 chunk-model
+        start, 14 choices of the bonus's controls. """
     key = jax.random.PRNGKey(base)
     for v in values:
         assert 0 <= int(v) < 2**32, (base, values)
@@ -139,20 +145,36 @@ def make_steps(method, cfg, wm_cfg):
         return {**state, 'wm': model, 'scale': scale,
                 'opt': {**state['opt'], 'wm': opt}}, parts
 
-    def decide(agent, model, obs, key, w, explore):
+    def decide(agent, model, old, obs, key, w, rate, key2, mode):
+        """ old: the policy at the end of the offline phase. """
         c, score = method.propose(agent, obs, key, cfg)
-        best = jnp.argmax(score)
-        if not explore:
-            return c[best], {}
+        if mode == 'off':
+            return c[jnp.argmax(score)], {}
+        if mode == 'critics':
+            return jb.pick_by_critics(agent['critic'], obs, c, score,
+                                      method.propose(old, obs, key2,
+                                                     cfg)[0][:1])
         d = jb.disagreement(model, obs, c, cfg['chunk_len'],
                             cfg['action_dim'])
-        pick = jnp.argmax(score + w * d)
-        return c[pick], {'changed': pick != best, 'bonus': (w * d).mean(),
-                         'disagreement': d.mean()}
+        i, aux = jb.pick(mode, score, d, w, rate, key2)
+        return c[i], aux
 
     return (jax.jit(jax.vmap(agent_step)), jax.jit(jax.vmap(wm_step)),
-            jax.jit(jax.vmap(decide, in_axes=(0, 0, 0, 0, 0, None)),
-                    static_argnums=5))
+            jax.jit(jax.vmap(decide, in_axes=(0,) * 8 + (None,)),
+                    static_argnums=8))
+
+
+def make_chunk_steps(method, cfg, m):
+    """ The chunk model's functions, over all seeds at once. """
+    def extend(model, agent, batch, key):
+        out = cm.extend(model, lambda o, k: method.next_chunk(agent, o, k,
+                                                              cfg),
+                        batch, key, cfg, m)
+        return out, {'imagined_reward': (out['chunk_reward']
+                                         - batch['chunk_reward']).mean()}
+    return (jax.jit(jax.vmap(lambda k, s: cm.init(k, s, cfg, m))),
+            jax.jit(jax.vmap(lambda model, b: cm.update(model, b, m))),
+            jax.jit(jax.vmap(extend)))
 
 
 # -------------------------------------------------------------------- files
@@ -199,10 +221,15 @@ class Wandb:
 
 # ----------------------------------------------------------------- the run
 
-def run(method, config, seeds, use_bonus, load=None, resume=None):
+def run(method, config, seeds, bonus, target='plain', load=None, resume=None):
     g, S = config.general, len(seeds)
     out = pathlib.Path(g.out_dir)
-    name = method.NAME + ('_bonus' if use_bonus else '')
+    name = (method.NAME
+            + {'off': '', 'on': '_bonus'}.get(bonus, f'_{bonus}')
+            + ('' if target == 'plain' else f'_{target}'))
+    if method.USES_GOALS and (target != 'plain' or bonus == 'critics'):
+        raise SystemExit(f'{method.NAME} has no --target={target} '
+                         f'--bonus={bonus}')
     print(f'{name} | seeds {seeds} | {g.env_name} | out {out}')
     print('jax devices:', jax.devices())
     if jax.default_backend() != 'gpu' and not os.environ.get('ALLOW_CPU'):
@@ -240,6 +267,10 @@ def run(method, config, seeds, use_bonus, load=None, resume=None):
     # a stream of its own for the world model's online rows
     wm_gens = [np.random.default_rng(1_000_000_007 + s) for s in seeds]
     done_updates, cal = 0, None
+    online, model, old = False, None, None      # set when online starts
+    cm_cfg = cm.settings(config)
+    cm_init, cm_step, cm_extend = make_chunk_steps(method, cfg, cm_cfg)
+    wanted = [[] for _ in seeds]    # did the bonus want another chunk, lately
 
     # logs
     evals = [SeedCSV(out / f'seed{s}/eval_log.csv', EVAL_FIELDS,
@@ -248,7 +279,8 @@ def run(method, config, seeds, use_bonus, load=None, resume=None):
     episodes = [SeedCSV(out / f'seed{s}/episodes.csv', EPISODE_FIELDS,
                         {'method': name, 'seed': s}) for s in seeds]
     from importlib.metadata import version
-    info = {'method': method.NAME, 'bonus': use_bonus, 'seeds': seeds,
+    info = {'method': method.NAME, 'bonus': bonus, 'target': target,
+            'seeds': seeds,
             'loaded': load or resume, 'dataset': sums,
             'versions': {k: version(k) for k in (
                 'ogbench', 'mujoco', 'dm_control', 'numpy', 'jax')},
@@ -274,7 +306,8 @@ def run(method, config, seeds, use_bonus, load=None, resume=None):
                  'wm_gen_states': [r.bit_generator.state for r in wm_gens]}
         if cal is not None:
             extra['calibration'] = {k: v.tolist() for k, v in cal.items()}
-        save_checkpoint(out / f'engine_{tag}.ckpt', state, extra)
+        save_checkpoint(out / f'engine_{tag}.ckpt', state if model is None
+                        else {**state, 'chunk_model': model}, extra)
         print(f'saved {out / f"engine_{tag}.ckpt"}', flush=True)
 
     if load or resume:
@@ -291,7 +324,7 @@ def run(method, config, seeds, use_bonus, load=None, resume=None):
     def train_step(i, phase, log_step):
         """ One update of the policy and critic, and a world-model update
             every train_every steps. """
-        nonlocal state, done_updates
+        nonlocal state, done_updates, model
         rows = [{} for _ in seeds] if i % int(g.log_every) == 0 else None
 
         def note(prefix, parts):
@@ -308,17 +341,50 @@ def run(method, config, seeds, use_bonus, load=None, resume=None):
                  else replay.gather_windows_mixed(ring, on))
             state, parts = wm_step(state, b, seed_keys(2, seeds, phase + i))
             note('wm', parts)
-        state, parts = agent_step(state, method.sample(replay, gens, cfg),
-                                  seed_keys(1, seeds, phase + i))
+        if online and target == 'real':
+            at = replay.starts(cfg['batch_size'], L, gens)
+            b, joined = replay.extend_with_next(
+                replay.gather_chunks(at, cfg['gamma']), at, cfg['gamma'])
+            note('target', {'extended': joined.mean((1, 2))})
+        else:
+            b = method.sample(replay, gens, cfg)
+        if online and target == 'imagined':
+            model, parts = cm_step(model, b)
+            note('chunk_model', parts)
+            b, parts = cm_extend(model, state['qc'], b,
+                                 seed_keys(12, seeds, i))
+            note('target', parts)
+        state, parts = agent_step(state, b, seed_keys(1, seeds, phase + i))
         note('agent', parts)
         done_updates += 1
         if rows is not None:
             log_metrics(rows, log_step)
 
-    def decide(obs, keys, explore):
-        w = jnp.asarray(cal['w'] if explore else np.zeros(S), jnp.float32)
-        chunk, aux = decide_fn(state['qc'], state['wm'], jnp.asarray(obs),
-                               keys, w, explore)
+    def fit_chunk_model():
+        """ The chunk model, fitted to the offline data. """
+        own = [np.random.default_rng(3_000_000_019 + s) for s in seeds]
+        draw = lambda: replay.gather_chunks(
+            replay.starts(cfg['batch_size'], L, own), cfg['gamma'])
+        first = [draw() for _ in range(20)]
+        cat = lambda k: jnp.concatenate([b[k] for b in first], 1)
+        fitted = cm_init(seed_keys(13, seeds), jax.vmap(cm.change_scale)(
+            cat('obs'), cat('next_obs'), cat('valid')))
+        for j in range(int(config.chunk_model.pretrain_steps)):
+            use_file_for(offline_steps + j)
+            fitted, parts = cm_step(fitted, draw())
+        print('chunk model fitted:', {k: np.asarray(v).round(4).tolist()
+                                      for k, v in parts.items()}, flush=True)
+        return fitted
+
+    def decide(obs, keys, mode, keys2=None):
+        w = jnp.asarray(np.zeros(S) if mode == 'off' or cal is None
+                        else cal['w'], jnp.float32)
+        rate = jnp.asarray([np.mean(x[-1000:]) if x else 0.0 for x in wanted],
+                           jnp.float32)
+        chunk, aux = decide_fn(state['qc'], state['wm'],
+                               state['qc'] if old is None else old,
+                               jnp.asarray(obs), keys, w, rate,
+                               keys if keys2 is None else keys2, mode)
         return (np.asarray(chunk).reshape(S, L, envs.action_dim),
                 {k: np.asarray(v, np.float64) for k, v in aux.items()})
 
@@ -336,7 +402,7 @@ def run(method, config, seeds, use_bonus, load=None, resume=None):
             alive, k = np.ones(S, bool), 0
             while alive.any():
                 chunk, _ = decide(obs, seed_keys(7, seeds, step, ep, k),
-                                  False)
+                                  'off')
                 k += 1
                 for a in range(L):
                     if not alive.any():
@@ -384,8 +450,11 @@ def run(method, config, seeds, use_bonus, load=None, resume=None):
         return
 
     # ------------------------------------------------------------ online
+    online, old = True, state['qc']
+    if target == 'imagined':
+        model = fit_chunk_model()
     use_file_for(offline_steps)     # the file in use at the end of offline
-    if use_bonus:
+    if bonus in jb.NEEDS_WEIGHT:
         cal = jb.calibrate(method.propose, state, replay, seeds,
                            float(config.bonus.beta), cfg, make_key)
         info['bonus_calibration'] = {k: v.tolist() for k, v in cal.items()}
@@ -404,13 +473,17 @@ def run(method, config, seeds, use_bonus, load=None, resume=None):
     for step in range(1, online_steps + 1):
         if (pos >= L).any():
             # Computed for every seed, used by those whose chunk is over.
-            new, aux = decide(obs, seed_keys(3, seeds, decisions), use_bonus)
+            new, aux = decide(obs, seed_keys(3, seeds, decisions), bonus,
+                              seed_keys(14, seeds, decisions))
             decisions += 1
+            want = aux.pop('wanted', None)
             for i in np.flatnonzero(pos >= L):
                 chunks[i], pos[i] = new[i], 0
                 ep[i]['n'] += 1
                 for k, v in aux.items():
                     ep[i][k] += float(v[i])
+                if want is not None:
+                    wanted[i].append(want[i])
         act = chunks[np.arange(S), pos]
         pos += 1
         outs = envs.step(act)
@@ -454,8 +527,8 @@ def run(method, config, seeds, use_bonus, load=None, resume=None):
 
 
 def main(method):
-    own = {'--bonus': None, '--seeds': '0,1,2', '--load': None,
-           '--resume': None}
+    own = {'--bonus': None, '--target': 'plain', '--seeds': '0,1,2',
+           '--load': None, '--resume': None}
     rest = []
     for a in sys.argv[1:]:
         k, _, v = a.partition('=')
@@ -463,8 +536,10 @@ def main(method):
             own[k] = v
         else:
             rest.append(a)
-    if own['--bonus'] not in ('on', 'off'):
+    if own['--bonus'] not in jb.MODES:
         raise SystemExit('say --bonus=on or --bonus=off')
+    if own['--target'] not in ('plain', 'imagined', 'real'):
+        raise SystemExit('--target is plain, imagined or real')
     run(method, load_config(ROOT, rest),
-        [int(s) for s in own['--seeds'].split(',')], own['--bonus'] == 'on',
-        load=own['--load'], resume=own['--resume'])
+        [int(s) for s in own['--seeds'].split(',')], own['--bonus'],
+        own['--target'], load=own['--load'], resume=own['--resume'])

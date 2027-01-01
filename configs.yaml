@@ -26,6 +26,16 @@ defaults:
   bonus:
     beta: 1.0
 
+  # The model of the one-chunk target (common/chunk_model.py), used with
+  # --target=imagined.
+  chunk_model:
+    imagined_chunks: 1
+    members: 2
+    hidden_dim: 512
+    num_layers: 3
+    lr: 3e-4
+    pretrain_steps: 20000       # on the offline data, before the online phase
+
   # Official QC (github.com/ColinQiyangLi/qc). The policy settings of all three
   # methods, and the critic settings of QC and SQC.
   qc:
